@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neural-SGBD — Console Neurodados/BCI</title>
+<style>
+  :root{--bg:#0d1117;--panel:#161b22;--panel2:#1c2330;--line:#2d333b;--txt:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  *{box-sizing:border-box} body{margin:0;font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+  header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+  header h1{font-size:19px;margin:0} header .sub{color:var(--mut);font-size:12px}
+  main{padding:16px 20px;display:grid;gap:14px;max-width:1400px;margin:0 auto}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  .card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .card b{display:block;font-size:22px} .card span{color:var(--mut);font-size:12px}
+  .row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
+  label{color:var(--mut);font-size:12px;display:block}
+  select,input,button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
+  button{background:#1f6feb;border-color:#1f6feb;cursor:pointer;font-weight:600} button:hover{background:#388bfd}
+  button.sec{background:var(--panel2);border-color:var(--line)}
+  canvas{width:100%;height:280px;background:#0a0e14;border-radius:8px;border:1px solid var(--line)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px} th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+  th{color:var(--mut);font-weight:600} tr.win{cursor:pointer} tr.win:hover{background:var(--panel2)} tr.sel{background:#1c2f4a}
+  .badge{padding:1px 7px;border-radius:20px;font-size:11px;border:1px solid var(--line)}
+  .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  .grid2{display:grid;grid-template-columns:1.6fr 1fr;gap:14px} @media(max-width:900px){.grid2{grid-template-columns:1fr}}
+  .barwrap{display:flex;align-items:center;gap:8px;margin:5px 0} .barwrap label{width:74px}
+  .bar{height:14px;background:linear-gradient(90deg,#1f6feb,#58a6ff);border-radius:3px;min-width:2px}
+  .mono{font-family:ui-monospace,monospace;font-size:12px;color:var(--mut)} .err{color:var(--bad);white-space:pre-wrap}
+  h2{font-size:15px;margin:2px 0 10px}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>🧠 Neural-SGBD</h1><div class="sub">SGBD nativo para neurodados/BCI · console visual</div></div>
+  <div class="row" style="margin-left:auto">
+    <button id="btnDemo">▶ Gerar dados sintéticos</button>
+    <button id="btnRefresh" class="sec">↻ Atualizar</button>
+  </div>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <div id="err" class="err"></div>
+
+  <section class="panel">
+    <h2>Sinal — waveform do segmento (zone maps → descompressão)</h2>
+    <div class="row">
+      <div><label>Sessão</label><select id="selSession"></select></div>
+      <div><label>Segmento</label><select id="selSegment"></select></div>
+      <div><label>Canal</label><select id="selChannel"></select></div>
+      <div><label>Clipping máx (pruning)</label><input id="inClip" type="number" step="0.01" min="0" max="1" value="1"></div>
+      <button id="btnSignal">Carregar sinal</button>
+    </div>
+    <p class="mono" id="signalMeta">nenhum sinal carregado</p>
+    <canvas id="wave" width="1200" height="280"></canvas>
+    <div class="row" style="margin-top:8px">
+      <button id="btnLive" class="sec">▶ Live tail (SSE)</button>
+      <span class="mono" id="liveLog">closed-loop: frames recentes do WAL aparecem aqui ao vivo</span>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <h2>Qualidade por canal (zone map do bloco)</h2>
+      <div style="max-height:320px;overflow:auto">
+        <table><thead><tr><th>Canal</th><th>RMS</th><th>P2P</th><th>Clipping</th><th>Linha 50/60Hz</th><th>Estado</th></tr></thead>
+        <tbody id="tblQuality"></tbody></table>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Bandpower da janela selecionada</h2>
+      <div id="bands"><p class="mono">clique numa janela abaixo</p></div>
+      <h2 style="margin-top:16px">Escalas clínicas</h2>
+      <div id="assessList" class="mono">—</div>
+      <div class="row" style="margin-top:8px">
+        <div><label>Sujeito</label><input id="asSubj" value="S01" size="8"></div>
+        <div><label>Escala</label><input id="asScale" value="Fugl-Meyer" size="12"></div>
+        <div><label>Score</label><input id="asScore" type="number" step="0.1" value="42"></div>
+        <button id="btnAssess" class="sec">Adicionar</button>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>SIGNAL_WINDOWS — clique para ver o espectro</h2>
+    <div class="row">
+      <div><label>Duração (s)</label><input id="inDur" type="number" step="0.5" min="0.1" value="1"></div>
+      <div><label>Passo (s)</label><input id="inStep" type="number" step="0.5" min="0.1" value="1"></div>
+      <button id="btnWindows">Executar consulta</button>
+      <span class="mono" id="explain"></span>
+    </div>
+    <div style="max-height:340px;overflow:auto;margin-top:10px">
+      <table><thead><tr><th>Seg</th><th>Janela</th><th>Início (amostra)</th><th>Canais</th><th>RMS médio</th><th>Clipping máx</th><th>Alfa μ (8–13Hz)</th></tr></thead>
+      <tbody id="tblWindows"></tbody></table>
+    </div>
+  </section>
+  <p class="mono">UI embutida (ADR-0006) sobre a mesma API da CLI <span class="mono">nsdb</span> · dados reais de <span id="dbpath">—</span></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const fmt=(n,d=3)=>Number(n).toLocaleString('pt-BR',{maximumFractionDigits:d});
+const api=async(u,o)=>{const r=await fetch(u,o);if(!r.ok)throw new Error((await r.text())||r.status);return r.json()};
+function err(e){$('err').textContent=e.message||e}
+let segs=[],curWindows=[];
+
+async function loadStatus(){
+  const s=await api('/api/status');
+  $('dbpath').textContent=s.db_dir;
+  $('cards').innerHTML=[['Sujeitos',s.subjects],['Sessões',s.sessions],['Segmentos',s.segments],
+    ['Arquivos WAL',s.wal_files],['WAL (MB)',fmt(s.wal_bytes/1048576,2)],['Segmentos (MB)',fmt(s.segment_bytes/1048576,2)]]
+    .map(([l,v])=>`<div class="card"><b>${v}</b><span>${l}</span></div>`).join('');
+}
+async function loadSessions(){
+  const d=await api('/api/sessions');
+  $('selSession').innerHTML=d.sessions.length?d.sessions.map(s=>`<option value="${s.session_id}">${s.session_id} · ${s.subject_id} · ${s.sample_rate_hz}Hz</option>`).join(''):'<option value="">(nenhuma — gere dados sintéticos)</option>';
+  $('assessList').innerHTML=d.assessments.length?d.assessments.map(a=>`${a.subject_id} · ${a.scale}: <b>${a.score??'—'}</b> <span>(${a.assessed_at})</span>`).join('<br>'):'nenhuma escala registrada';
+  await loadSegments();
+}
+async function loadSegments(){
+  const sess=$('selSession').value; if(!sess){$('selSegment').innerHTML='';return}
+  const d=await api('/api/segments?session='+encodeURIComponent(sess));
+  segs=d;
+  $('selSegment').innerHTML=d.map(s=>`<option value="${s.seq}">#${s.seq} ${s.file_name}</option>`).join('');
+  renderQuality(); await loadSignal(); await loadWindows(false);
+}
+function curSeg(){return segs.find(s=>String(s.seq)===$('selSegment').value)}
+function renderQuality(){
+  const s=curSeg(); if(!s){$('tblQuality').innerHTML='';return}
+  $('selChannel').innerHTML=s.blocks.map((b,i)=>`<option value="${i}">${b.channel}</option>`).join('');
+  $('tblQuality').innerHTML=s.blocks.map(b=>{
+    const clipCls=b.clipping_ratio>0.01?'bad':(b.clipping_ratio>0?'warn':'ok');
+    const st=b.flatline?'<span class="badge bad">flatline</span>':(b.clipping_ratio>0.01?'<span class="badge bad">clipping</span>':'<span class="badge ok">ok</span>');
+    const ln=Math.max(b.line_noise_50_hz,b.line_noise_60_hz);
+    return `<tr><td>${b.channel}</td><td>${fmt(b.rms,1)}</td><td>${b.peak_to_peak}</td><td class="${clipCls}">${fmt(b.clipping_ratio*100,2)}%</td><td class="${ln>0.05?'warn':''}">${fmt(ln*100,1)}%</td><td>${st}</td></tr>`}).join('');
+}
+function drawWave(samples){
+  const c=$('wave'),x=c.getContext('2d'),W=c.width,H=c.height;
+  x.clearRect(0,0,W,H); x.strokeStyle='#232a35'; x.lineWidth=1;
+  for(let i=1;i<8;i++){x.beginPath();x.moveTo(W*i/8,0);x.lineTo(W*i/8,H);x.stroke()}
+  for(let i=1;i<4;i++){x.beginPath();x.moveTo(0,H*i/4);x.lineTo(W,H*i/4);x.stroke()}
+  x.strokeStyle='#2d333b';x.beginPath();x.moveTo(0,H/2);x.lineTo(W,H/2);x.stroke();
+  if(!samples.length){x.fillStyle='#8b949e';x.font='14px system-ui';x.fillText('sem dados — gere dados sintéticos',16,24);return}
+  const mx=Math.max(...samples.map(Math.abs),1)*1.1;
+  x.strokeStyle='#58a6ff';x.lineWidth=1.4;x.beginPath();
+  samples.forEach((v,i)=>{const px=i/(samples.length-1)*W,py=H/2-(v/mx)*(H/2-8);i?x.lineTo(px,py):x.moveTo(px,py)});
+  x.stroke();
+}
+async function loadSignal(){
+  const sess=$('selSession').value; if(!sess)return;
+  const seq=$('selSegment').value, ch=$('selChannel').value||0;
+  const d=await api(`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channel=${ch}&max_points=1600`);
+  drawWave(d.samples);
+  $('signalMeta').textContent=`${d.file_name} · canal ${d.channel_names[d.channel_index]} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride}) · RMS ${fmt(d.stats.rms,1)} · clipping ${fmt(d.stats.clipping_ratio*100,2)}% · drift relógio ${''}`;
+}
+function renderBands(bp){
+  const names=['delta 1–4','theta 4–8','alfa/mu 8–13','beta 13–30','gama 30–80'];
+  const mx=Math.max(...bp,1e-9);
+  $('bands').innerHTML=names.map((n,i)=>`<div class="barwrap"><label>${n}</label><div class="bar" style="width:${(bp[i]/mx*55).toFixed(1)}%"></div><span class="mono">${fmt(bp[i],1)}</span></div>`).join('');
+}
+async function loadWindows(render=true){
+  const sess=$('selSession').value; if(!sess){return}
+  const dur=$('inDur').value,step=$('inStep').value,clip=$('inClip').value;
+  const d=await api(`/api/windows?session=${encodeURIComponent(sess)}&duration_s=${dur}&step_s=${step}&max_clipping=${clip}`);
+  curWindows=d.windows;
+  $('explain').textContent=`EXPLAIN: ${d.explain.segments} segmentos · ${d.explain.blocks_read} blocos lidos · ${d.explain.blocks_pruned} podados por zone map`;
+  $('tblWindows').innerHTML=d.windows.map((w,i)=>`<tr class="win" data-i="${i}"><td>${w.segment_seq}</td><td>${w.window_index}</td><td>${w.start_sample}</td><td>${w.channels_used}</td><td>${fmt(w.mean_rms,1)}</td><td>${fmt(w.max_clipping_ratio*100,3)}%</td><td>${fmt(w.bandpower_mean[2],1)}</td></tr>`).join('')||'<tr><td colspan="7">nenhuma janela (critérios de qualidade muito estritos?)</td></tr>';
+  document.querySelectorAll('tr.win').forEach(tr=>tr.onclick=()=>{
+    document.querySelectorAll('tr.win').forEach(t=>t.classList.remove('sel'));tr.classList.add('sel');
+    renderBands(curWindows[+tr.dataset.i].bandpower_mean);
+  });
+  if(d.windows.length)renderBands(d.windows[0].bandpower_mean);
+}
+async function refresh(){try{$('err').textContent='';await loadStatus();await loadSessions()}catch(e){err(e)}}
+
+$('btnDemo').onclick=async()=>{try{$('err').textContent='';$('btnDemo').textContent='⏳ gerando…';
+  const suf=Date.now().toString().slice(-6);
+  await api('/api/ingest-synthetic',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({session_id:'sess-ui-'+suf,subject_id:'S01',channels:64,sample_rate_hz:1000,seconds:10})});
+  $('btnDemo').textContent='▶ Gerar dados sintéticos';await refresh();
+  }catch(e){$('btnDemo').textContent='▶ Gerar dados sintéticos';err(e)}};
+let liveEs=null;
+$('btnLive').onclick=()=>{
+  if(liveEs){liveEs.close();liveEs=null;$('btnLive').textContent='▶ Live tail (SSE)';$('liveLog').textContent='stream encerrado';return}
+  const sess=$('selSession').value; if(!sess)return;
+  liveEs=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
+  $('btnLive').textContent='⏹ Parar live tail';
+  liveEs.onmessage=e=>{try{const f=JSON.parse(e.data);$('liveLog').textContent=`seq ${f.seq} · RMS ${fmt(f.mean_rms,0)} · ${f.n_channels}ch×${f.n_samples}`;}catch(_){}};
+  liveEs.onerror=()=>{$('liveLog').textContent='stream desconectado (servidor/gravação encerrados?)'};
+};
+$('btnRefresh').onclick=refresh;
+$('btnSignal').onclick=()=>loadSignal().catch(err);
+$('btnWindows').onclick=()=>loadWindows().catch(err);
+$('selSession').onchange=loadSegments;
+$('selSegment').onchange=()=>{renderQuality();loadSignal().catch(err)};
+$('selChannel').onchange=()=>loadSignal().catch(err);
+$('btnAssess').onclick=async()=>{try{
+  await api('/api/assessments',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({subject_id:$('asSubj').value,scale:$('asScale').value,score:parseFloat($('asScore').value)})});
+  await loadSessions();}catch(e){err(e)}};
+refresh();
+</script>
+</body>
+</html>

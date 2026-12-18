@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/neuralsgbd-core",
+    "crates/neuralsgbd-storage",
+    "crates/neuralsgbd-catalog",
+    "crates/neuralsgbd-dsp",
+    "crates/neuralsgbd-connectors",
+    "crates/neuralsgbd-datafusion",
+    ".",
+]
+
+[features]
+# Conector serial USB (OpenBCI Cyton) — requer libudev no Linux.
+serial = ["neuralsgbd-connectors/serial"]
+# SQL completo via Apache DataFusion (pesado; fora do binário leve padrão).
+datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "dep:tokio"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SGBD nativo para neurodados e BCI — motor HTAP multi-modal"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1"
+thiserror = "2"
+anyhow = "1"
+
+[package]
+name = "neuralsgbd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI do Neural-SGBD"
+
+[[bin]]
+name = "nsdb"
+path = "src/main.rs"
+
+[dependencies]
+neuralsgbd-core = { path = "crates/neuralsgbd-core" }
+neuralsgbd-storage = { path = "crates/neuralsgbd-storage" }
+neuralsgbd-catalog = { path = "crates/neuralsgbd-catalog" }
+neuralsgbd-dsp = { path = "crates/neuralsgbd-dsp" }
+neuralsgbd-connectors = { path = "crates/neuralsgbd-connectors", default-features = false }
+neuralsgbd-datafusion = { path = "crates/neuralsgbd-datafusion", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lib]
+name = "neuralsgbd"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

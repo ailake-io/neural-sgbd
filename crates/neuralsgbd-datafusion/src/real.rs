@@ -1,0 +1,1150 @@
+//! Adaptador Apache DataFusion para o Neural-SGBD (Fase 4, ADR-0003).
+//!
+//! Expõe o banco como tabelas SQL:
+//! - catálogo: `subjects`, `sessions`, `assessments`, `segments` (MemTables
+//!   materializadas do SQLite — JOINs longitudinais funcionam em SQL puro);
+//! - `signal`: provedor que varre os segmentos `.nsg` (1 linha/amostra/canal),
+//!   com pruning por zone map quando há filtro de clipping explícito via
+//!   `signal_windows` (abaixo);
+//! - `signal_windows`: janelas deslizantes pré-computadas pelo motor
+//!   (`SIGNAL_WINDOWS` + zone maps + bandpower) — é o pushdown de DSP.
+//!
+//! Limites honestos do MVP DataFusion: o scan de `signal` materializa linhas
+//! (amostras), portanto é voltado a consultas analíticas sobre janelas/canais,
+//! não a varredura bruta de sinais de 20kHz. `RE_REFERENCE`/`BANDPOWER` como
+//! UDFs vetorizadas sobre arrays entram na evolução (Fase 4b).
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use datafusion::arrow::array::{
+    Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+use datafusion::catalog::Session;
+use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::error::DataFusionError;
+use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::physical_plan::ExecutionPlan;
+use neuralsgbd_catalog::Catalog;
+use std::any::Any;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+type DFResult<T> = std::result::Result<T, DataFusionError>;
+type SchemaRef = Arc<Schema>;
+
+fn field(name: &str, dt: DataType) -> Field {
+    Field::new(name, dt, false)
+}
+
+// ---------------- signal (amostra a amostra) ----------------
+
+#[derive(Debug)]
+struct SignalProvider {
+    db: PathBuf,
+    schema: SchemaRef,
+}
+
+impl SignalProvider {
+    fn new(db: PathBuf) -> Self {
+        let schema = Arc::new(Schema::new(vec![
+            field("session_id", DataType::Utf8),
+            field("segment_file", DataType::Utf8),
+            field("channel_name", DataType::Utf8),
+            field("sample_idx", DataType::UInt64),
+            field("device_ts_ns", DataType::Int64),
+            field("ingest_ts_ns", DataType::Int64),
+            field("value_uv", DataType::Int32),
+        ]));
+        Self { db, schema }
+    }
+
+    fn build(&self) -> DFResult<MemTable> {
+        let catalog = Catalog::open(&self.db).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let segments = catalog.list_segments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (mut sessions, mut files, mut channels, mut idxs, mut devs, mut ings, mut vals) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for seg in &segments {
+            let path = if std::path::Path::new(&seg.path).is_absolute() {
+                PathBuf::from(&seg.path)
+            } else {
+                self.db.join(&seg.path)
+            };
+            let reader = neuralsgbd_storage::SegmentReader::open(&path)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let chunk = reader.read_chunk().map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let dt = 1e9 / reader.header.sample_rate_hz;
+            for (ci, name) in reader.header.channel_names.iter().enumerate() {
+                for (i, &v) in chunk.channel(ci).iter().enumerate() {
+                    sessions.push(seg.session_id.clone());
+                    files.push(seg.file_name.clone());
+                    channels.push(name.clone());
+                    idxs.push(i as u64);
+                    devs.push(reader.header.start_device_ts_ns + (i as f64 * dt) as i64);
+                    ings.push(reader.header.clock.device_to_ingest(
+                        reader.header.start_device_ts_ns + (i as f64 * dt) as i64));
+                    vals.push(v as i32);
+                }
+            }
+        }
+        let batch = RecordBatch::try_new(
+            self.schema.clone(),
+            vec![
+                Arc::new(StringArray::from(sessions)),
+                Arc::new(StringArray::from(files)),
+                Arc::new(StringArray::from(channels)),
+                Arc::new(UInt64Array::from(idxs)),
+                Arc::new(Int64Array::from(devs)),
+                Arc::new(Int64Array::from(ings)),
+                Arc::new(Int32Array::from(vals)),
+            ],
+        )?;
+        MemTable::try_new(self.schema.clone(), vec![vec![batch]])
+    }
+}
+
+#[async_trait]
+impl TableProvider for SignalProvider {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.build()?.scan(state, projection, filters, limit).await
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+}
+
+// ---------------- signal_windows (DSP pushdown) ----------------
+
+#[derive(Debug)]
+struct WindowsProvider {
+    db: PathBuf,
+    schema: SchemaRef,
+    duration_s: f64,
+    step_s: f64,
+    max_clipping: f64,
+}
+
+impl WindowsProvider {
+    fn new(db: PathBuf) -> Self {
+        let schema = Arc::new(Schema::new(vec![
+            field("session_id", DataType::Utf8),
+            field("segment_file", DataType::Utf8),
+            field("window_index", DataType::UInt64),
+            field("start_sample", DataType::UInt64),
+            field("start_device_ts_ns", DataType::Int64),
+            field("channels_used", DataType::UInt64),
+            field("mean_rms", DataType::Float64),
+            field("max_clipping_ratio", DataType::Float64),
+            field("bandpower_delta", DataType::Float64),
+            field("bandpower_theta", DataType::Float64),
+            field("bandpower_alpha", DataType::Float64),
+            field("bandpower_beta", DataType::Float64),
+            field("bandpower_gamma", DataType::Float64),
+        ]));
+        Self { db, schema, duration_s: 1.0, step_s: 1.0, max_clipping: 0.01 }
+    }
+
+    fn build(&self) -> DFResult<MemTable> {
+        // Reusa o motor: janelas = serviço do binário principal não está
+        // disponível aqui; replicamos via storage+dsp diretamente.
+        let catalog = Catalog::open(&self.db).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let segments = catalog.list_segments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (mut sess, mut files, mut wi, mut starts, mut tss, mut chs, mut rmss, mut clips, mut bps) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+             Vec::<[f64; 5]>::new());
+        let rate_fallback = 250.0f64;
+        let _ = rate_fallback;
+        for seg in &segments {
+            let path = if std::path::Path::new(&seg.path).is_absolute() {
+                PathBuf::from(&seg.path)
+            } else {
+                self.db.join(&seg.path)
+            };
+            let reader = neuralsgbd_storage::SegmentReader::open(&path)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let rate = reader.header.sample_rate_hz;
+            let max_clip = self.max_clipping;
+            let (chunk, _, _) = reader
+                .read_chunk_where(|s| s.clipping_ratio <= max_clip && !s.flatline)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if chunk.n_channels() == 0 {
+                continue;
+            }
+            let dur = (self.duration_s * rate) as usize;
+            let step = ((self.step_s * rate) as usize).max(1);
+            for (index, start) in neuralsgbd_dsp::signal_window_starts(
+                chunk.n_samples_per_channel(), dur, step,
+            )
+            .iter()
+            .enumerate()
+            {
+                let mut rms_sum = 0.0;
+                let mut bp = [0.0; 5];
+                let mut clip_max = 0.0f64;
+                for c in 0..chunk.n_channels() {
+                    let st = neuralsgbd_dsp::channel_stats(&chunk.channel(c)[*start..start + dur], rate);
+                    rms_sum += st.rms;
+                    clip_max = clip_max.max(st.clipping_ratio);
+                    for b in 0..5 {
+                        bp[b] += st.bandpower[b];
+                    }
+                }
+                let nch = chunk.n_channels() as f64;
+                sess.push(seg.session_id.clone());
+                files.push(seg.file_name.clone());
+                wi.push(index as u64);
+                starts.push(*start as u64);
+                tss.push(chunk.start_device_ts_ns + (*start as f64 * 1e9 / rate) as i64);
+                chs.push(chunk.n_channels() as u64);
+                rmss.push(rms_sum / nch);
+                clips.push(clip_max);
+                bps.push(bp.map(|v| v / nch));
+            }
+        }
+        let col = |i: usize| Float64Array::from(bps.iter().map(|b| b[i]).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(
+            self.schema.clone(),
+            vec![
+                Arc::new(StringArray::from(sess)),
+                Arc::new(StringArray::from(files)),
+                Arc::new(UInt64Array::from(wi)),
+                Arc::new(UInt64Array::from(starts)),
+                Arc::new(Int64Array::from(tss)),
+                Arc::new(UInt64Array::from(chs)),
+                Arc::new(Float64Array::from(rmss)),
+                Arc::new(Float64Array::from(clips)),
+                Arc::new(col(0)),
+                Arc::new(col(1)),
+                Arc::new(col(2)),
+                Arc::new(col(3)),
+                Arc::new(col(4)),
+            ],
+        )?;
+        MemTable::try_new(self.schema.clone(), vec![vec![batch]])
+    }
+}
+
+#[async_trait]
+impl TableProvider for WindowsProvider {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.build()?.scan(state, projection, filters, limit).await
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+}
+
+// ---------------- catálogo como MemTables ----------------
+
+fn memtable(schema: Schema, cols: Vec<Arc<dyn datafusion::arrow::array::Array>>) -> DFResult<MemTable> {
+    let schema = Arc::new(schema);
+    let batch = RecordBatch::try_new(schema.clone(), cols)?;
+    MemTable::try_new(schema, vec![vec![batch]])
+}
+
+fn catalog_tables(db: &PathBuf) -> DFResult<Vec<(&'static str, MemTable)>> {
+    let cat = Catalog::open(db).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut out = Vec::new();
+
+    let subs = cat.list_subjects().map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "subjects",
+        memtable(
+            Schema::new(vec![
+                field("subject_id", DataType::Utf8),
+                field("label", DataType::Utf8),
+                field("protocol", DataType::Utf8),
+            ]),
+            vec![
+                Arc::new(StringArray::from(subs.iter().map(|s| s.subject_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(subs.iter().map(|s| s.label.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(subs.iter().map(|s| s.protocol.clone()).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let sess = cat.list_sessions().map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "sessions",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("subject_id", DataType::Utf8),
+                field("rig_id", DataType::Utf8),
+                field("protocol", DataType::Utf8),
+                field("sample_rate_hz", DataType::Float64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(sess.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(sess.iter().map(|s| s.subject_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(sess.iter().map(|s| s.rig_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(sess.iter().map(|s| s.protocol.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(sess.iter().map(|s| s.sample_rate_hz).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let assess = cat.list_assessments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "assessments",
+        memtable(
+            Schema::new(vec![
+                field("subject_id", DataType::Utf8),
+                field("scale", DataType::Utf8),
+                field("score", DataType::Float64),
+                field("assessed_at", DataType::Utf8),
+            ]),
+            vec![
+                Arc::new(StringArray::from(assess.iter().map(|a| a.subject_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(assess.iter().map(|a| a.scale.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(
+                    assess.iter().map(|a| a.score.unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(assess.iter().map(|a| a.assessed_at.clone()).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let segs = cat.list_segments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "segments",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("subject_id", DataType::Utf8),
+                field("file_name", DataType::Utf8),
+                field("seq", DataType::Int64),
+                field("n_channels", DataType::Int64),
+                field("n_samples", DataType::Int64),
+                field("bytes_raw", DataType::Int64),
+                field("bytes_compressed", DataType::Int64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(segs.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(segs.iter().map(|s| s.subject_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(segs.iter().map(|s| s.file_name.clone()).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(segs.iter().map(|s| s.seq).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(segs.iter().map(|s| s.n_channels).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(segs.iter().map(|s| s.n_samples).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(segs.iter().map(|s| s.bytes_raw).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(segs.iter().map(|s| s.bytes_compressed).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let units = list_all_units(&cat)?;
+    out.push((
+        "units",
+        memtable(
+            Schema::new(vec![
+                field("unit_id", DataType::Utf8),
+                field("session_id", DataType::Utf8),
+                field("channel_name", DataType::Utf8),
+                field("area", DataType::Utf8),
+                field("sorting_quality", DataType::Float64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(units.iter().map(|u| u.unit_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(units.iter().map(|u| u.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(units.iter().map(|u| u.channel_name.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(units.iter().map(|u| u.area.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(units.iter().map(|u| u.sorting_quality.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let mut pulses = Vec::new();
+    for s in cat.list_sessions().map_err(|e| DataFusionError::External(Box::new(e)))? {
+        pulses.extend(cat.list_pulses(&s.session_id).map_err(|e| DataFusionError::External(Box::new(e)))?);
+    }
+    out.push((
+        "stimulation_pulses",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("channel_name", DataType::Utf8),
+                field("device_ts_ns", DataType::Int64),
+                field("amplitude_uA", DataType::Float64),
+                field("freq_hz", DataType::Float64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(pulses.iter().map(|p| p.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(pulses.iter().map(|p| p.channel_name.clone()).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(pulses.iter().map(|p| p.device_ts_ns).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(pulses.iter().map(|p| p.amplitude_ua.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(pulses.iter().map(|p| p.freq_hz.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+    Ok(out)
+}
+
+// ---------------- UDAF bandpower ----------------
+
+use datafusion::arrow::array::{Array, Float32Array, ListArray};
+use datafusion::logical_expr::{
+    AggregateUDFImpl, Signature, Volatility,
+};
+use datafusion::scalar::ScalarValue;
+use datafusion_expr_common::accumulator::Accumulator;
+use std::fmt;
+
+#[derive(Debug)]
+struct BandpowerAccumulator {
+    values: Vec<f32>,
+    rate: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl BandpowerAccumulator {
+    fn new() -> Self {
+        Self { values: Vec::new(), rate: 0.0, lo: 1.0, hi: 30.0 }
+    }
+}
+
+impl Accumulator for BandpowerAccumulator {
+    fn update_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> Result<(), datafusion::error::DataFusionError> {
+        if let Some(a) = values[0].as_any().downcast_ref::<Int32Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.values.push(a.value(i) as f32);
+                }
+            }
+        }
+        for (slot, arr) in [(0, &values[1]), (1, &values[2]), (2, &values[3])] {
+            if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
+                if !a.is_empty() && !a.is_null(0) {
+                    match slot {
+                        0 => self.rate = a.value(0),
+                        1 => self.lo = a.value(0),
+                        _ => self.hi = a.value(0),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue, datafusion::error::DataFusionError> {
+        if self.values.is_empty() || self.rate <= 0.0 {
+            return Ok(ScalarValue::Float64(None));
+        }
+        Ok(ScalarValue::Float64(Some(neuralsgbd_dsp::bandpower(
+            &self.values, self.rate, self.lo, self.hi,
+        ))))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.values.capacity() * std::mem::size_of::<f32>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>, datafusion::error::DataFusionError> {
+        let scalars: Vec<ScalarValue> = self.values.iter().map(|&v| ScalarValue::Float32(Some(v))).collect();
+        Ok(vec![
+            ScalarValue::List(ScalarValue::new_list(&scalars, &DataType::Float32, false)),
+            ScalarValue::Float64(Some(self.rate)),
+            ScalarValue::Float64(Some(self.lo)),
+            ScalarValue::Float64(Some(self.hi)),
+        ])
+    }
+
+    fn merge_batch(&mut self, states: &[datafusion::arrow::array::ArrayRef]) -> Result<(), datafusion::error::DataFusionError> {
+        if let Some(list) = states[0].as_any().downcast_ref::<ListArray>() {
+            for row in 0..list.len() {
+                if list.is_null(row) {
+                    continue;
+                }
+                let inner = list.value(row);
+                if let Some(a) = inner.as_any().downcast_ref::<Float32Array>() {
+                    for i in 0..a.len() {
+                        if !a.is_null(i) {
+                            self.values.push(a.value(i));
+                        }
+                    }
+                }
+            }
+        }
+        for (k, slot) in [(1usize, &mut self.rate), (2, &mut self.lo), (3, &mut self.hi)] {
+            if let Some(a) = states[k].as_any().downcast_ref::<Float64Array>() {
+                if !a.is_empty() && !a.is_null(0) {
+                    *slot = a.value(0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BandpowerUdf {
+    signature: Signature,
+}
+
+impl BandpowerUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::exact(
+                vec![
+                    DataType::Int32,
+                    DataType::Float64,
+                    DataType::Float64,
+                    DataType::Float64,
+                ],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl fmt::Display for BandpowerUdf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl AggregateUDFImpl for BandpowerUdf {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn name(&self) -> &str {
+        "bandpower"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Float64)
+    }
+    fn accumulator(
+        &self,
+        _args: datafusion_functions_aggregate_common::accumulator::AccumulatorArgs,
+    ) -> datafusion::error::Result<Box<dyn Accumulator>> {
+        Ok(Box::new(BandpowerAccumulator::new()))
+    }
+    fn state_fields(
+        &self,
+        args: datafusion_functions_aggregate_common::accumulator::StateFieldsArgs,
+    ) -> datafusion::error::Result<Vec<Field>> {
+        let list_field = Field::new_list_field(DataType::Float32, false);
+        Ok(vec![
+            Field::new(format!("{}_values", args.name), DataType::List(list_field.into()), true),
+            Field::new(format!("{}_rate", args.name), DataType::Float64, true),
+            Field::new(format!("{}_lo", args.name), DataType::Float64, true),
+            Field::new(format!("{}_hi", args.name), DataType::Float64, true),
+        ])
+    }
+}
+
+/// Executa SQL sobre o banco via DataFusion e retorna o resultado formatado
+/// como tabela texto (estilo `duckdb`/`psql`).
+pub fn build_context(db: &PathBuf) -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+    for (name, table) in catalog_tables(db).context("materializar catálogo")? {
+        ctx.register_table(name, Arc::new(table))?;
+    }
+    ctx.register_table("signal", Arc::new(SignalProvider::new(db.clone())))?;
+    ctx.register_table("signal_windows", Arc::new(WindowsProvider::new(db.clone())))?;
+    ctx.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(BandpowerUdf::new()));
+    Ok(ctx)
+}
+
+pub async fn run_sql(db: &PathBuf, query: &str) -> Result<String> {
+    let ctx = build_context(db)?;
+    let batches = ctx.sql(query).await.context("planejar SQL")?.collect().await.context("executar SQL")?;
+    Ok(batches_to_string(&batches))
+}
+
+// ---------------- Arrow Flight SQL ----------------
+
+pub struct NsdbFlightSql {
+    ctx: SessionContext,
+}
+
+impl NsdbFlightSql {
+    pub fn new(db: &PathBuf) -> Result<Self> {
+        Ok(Self { ctx: build_context(db)? })
+    }
+}
+
+#[allow(deprecated)]
+fn flight_info_for(schema: SchemaRef, ticket_any: Vec<u8>, descriptor: arrow_flight::FlightDescriptor) -> tonic::Response<arrow_flight::FlightInfo> {
+    let schema_bytes = {
+        arrow_flight::utils::flight_data_from_arrow_schema(
+            &schema,
+            &datafusion::arrow::ipc::writer::IpcWriteOptions::default(),
+        )
+        .data_header
+    };
+    tonic::Response::new(arrow_flight::FlightInfo {
+        schema: schema_bytes,
+        flight_descriptor: Some(descriptor),
+        endpoint: vec![arrow_flight::FlightEndpoint {
+            ticket: Some(arrow_flight::Ticket {
+                ticket: prost::bytes::Bytes::copy_from_slice(&ticket_any),
+            }),
+            location: vec![],
+            expiration_time: None,
+            app_metadata: prost::bytes::Bytes::new(),
+        }],
+        total_records: -1,
+        total_bytes: -1,
+        ordered: true,
+        app_metadata: prost::bytes::Bytes::new(),
+    })
+}
+
+fn flight_stream(batches: Vec<RecordBatch>) -> Pin<Box<dyn futures::Stream<Item = std::result::Result<arrow_flight::FlightData, tonic::Status>> + Send>> {
+    let stream = futures::stream::iter(batches.into_iter().map(Ok));
+    let encoder = arrow_flight::encode::FlightDataEncoderBuilder::new().build(stream);
+    let mapped = futures::StreamExt::map(encoder, |r| r.map_err(|e| tonic::Status::internal(e.to_string())));
+    Box::pin(mapped)
+}
+
+fn tables_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        field("catalog_name", DataType::Utf8),
+        field("db_schema_name", DataType::Utf8),
+        field("table_name", DataType::Utf8),
+        field("table_type", DataType::Utf8),
+        field("remarks", DataType::Utf8),
+    ]))
+}
+
+fn sql_info_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        field("info_name", DataType::Int32),
+        field("info_value", DataType::Utf8),
+    ]))
+}
+
+type Pin<T> = std::pin::Pin<T>;
+
+fn utf8_batch(schema: &SchemaRef, rows: Vec<Vec<String>>) -> RecordBatch {
+    let cols: Vec<Arc<dyn datafusion::arrow::array::Array>> = (0..schema.fields().len())
+        .map(|i| Arc::new(StringArray::from(rows.iter().map(|r| r[i].clone()).collect::<Vec<_>>())) as Arc<dyn datafusion::arrow::array::Array>)
+        .collect();
+    RecordBatch::try_new(schema.clone(), cols).expect("batch de metadados")
+}
+
+const NSDB_CATALOG: &str = "nsdb";
+const NSDB_SCHEMA: &str = "public";
+const NSDB_TABLES: [&str; 8] = [
+    "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses",
+];
+
+fn list_all_units(cat: &Catalog) -> DFResult<Vec<neuralsgbd_catalog::UnitRow>> {
+    let mut out = Vec::new();
+    for s in cat.list_sessions().map_err(|e| DataFusionError::External(Box::new(e)))? {
+        out.extend(cat.list_units(&s.session_id).map_err(|e| DataFusionError::External(Box::new(e)))?);
+    }
+    Ok(out)
+}
+
+#[async_trait::async_trait]
+impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
+    type FlightService = Self;
+
+    async fn get_flight_info_statement(
+        &self,
+        query: arrow_flight::sql::CommandStatementQuery,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use prost::Message as _;
+        let df = self.ctx.sql(&query.query).await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let schema: SchemaRef = df.schema().clone().into();
+        #[allow(deprecated)] // SchemaAsIpc é privado na arrow-flight 53
+        let schema_bytes = arrow_flight::utils::flight_data_from_arrow_schema(
+            &schema,
+            &datafusion::arrow::ipc::writer::IpcWriteOptions::default(),
+        )
+        .data_header;
+        let ticket_msg = arrow_flight::sql::TicketStatementQuery {
+            statement_handle: prost::bytes::Bytes::copy_from_slice(query.query.as_bytes()),
+        };
+        // O ticket carrega um `Any` protobuf (não a mensagem crua) — mesmo
+        // formato que o cliente usa em `as_any().encode_to_vec()`.
+        let ticket_bytes = {
+            use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+            ticket_msg.as_any().encode_to_vec()
+        };
+        let info = arrow_flight::FlightInfo {
+            schema: schema_bytes,
+            flight_descriptor: request.into_inner().into(),
+            endpoint: vec![arrow_flight::FlightEndpoint {
+                ticket: Some(arrow_flight::Ticket {
+                    ticket: prost::bytes::Bytes::copy_from_slice(&ticket_bytes),
+                }),
+                location: vec![],
+                expiration_time: None,
+                app_metadata: prost::bytes::Bytes::new(),
+            }],
+            total_records: -1,
+            total_bytes: -1,
+            ordered: true,
+            app_metadata: prost::bytes::Bytes::new(),
+        };
+        Ok(tonic::Response::new(info))
+    }
+
+    async fn do_get_statement(
+        &self,
+        ticket: arrow_flight::sql::TicketStatementQuery,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<
+        tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>,
+        tonic::Status,
+    > {
+        let query = String::from_utf8(ticket.statement_handle.to_vec())
+            .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+        let df = self.ctx.sql(&query).await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let batches = df.collect().await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let stream = futures::stream::iter(batches.into_iter().map(Ok));
+        let encoder = arrow_flight::encode::FlightDataEncoderBuilder::new().build(stream);
+        let mapped = futures::StreamExt::map(encoder, |r| {
+            r.map_err(|e| tonic::Status::internal(e.to_string()))
+        });
+        Ok(tonic::Response::new(Box::pin(mapped)))
+    }
+
+    async fn get_flight_info_catalogs(
+        &self,
+        _query: arrow_flight::sql::CommandGetCatalogs,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+        let schema = Arc::new(Schema::new(vec![field("catalog_name", DataType::Utf8)]));
+        Ok(flight_info_for(schema, arrow_flight::sql::CommandGetCatalogs {}.as_any().encode_to_vec(), request.into_inner()))
+    }
+
+    async fn do_get_catalogs(
+        &self,
+        _query: arrow_flight::sql::CommandGetCatalogs,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>, tonic::Status> {
+        let schema = Arc::new(Schema::new(vec![field("catalog_name", DataType::Utf8)]));
+        Ok(tonic::Response::new(flight_stream(vec![utf8_batch(&schema, vec![vec![NSDB_CATALOG.to_string()]])])))
+    }
+
+    async fn get_flight_info_schemas(
+        &self,
+        query: arrow_flight::sql::CommandGetDbSchemas,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+        let schema = Arc::new(Schema::new(vec![field("catalog_name", DataType::Utf8), field("db_schema_name", DataType::Utf8)]));
+        Ok(flight_info_for(schema, query.as_any().encode_to_vec(), request.into_inner()))
+    }
+
+    async fn do_get_schemas(
+        &self,
+        _query: arrow_flight::sql::CommandGetDbSchemas,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>, tonic::Status> {
+        let schema = Arc::new(Schema::new(vec![field("catalog_name", DataType::Utf8), field("db_schema_name", DataType::Utf8)]));
+        Ok(tonic::Response::new(flight_stream(vec![utf8_batch(&schema, vec![vec![NSDB_CATALOG.into(), NSDB_SCHEMA.into()]])])))
+    }
+
+    async fn get_flight_info_tables(
+        &self,
+        query: arrow_flight::sql::CommandGetTables,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+        let schema = tables_schema();
+        Ok(flight_info_for(schema, query.as_any().encode_to_vec(), request.into_inner()))
+    }
+
+    async fn do_get_tables(
+        &self,
+        _query: arrow_flight::sql::CommandGetTables,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>, tonic::Status> {
+        let schema = tables_schema();
+        let rows = NSDB_TABLES.iter().map(|t| vec![NSDB_CATALOG.into(), NSDB_SCHEMA.into(), t.to_string(), "TABLE".into(), String::new()]).collect();
+        Ok(tonic::Response::new(flight_stream(vec![utf8_batch(&schema, rows)])))
+    }
+
+    async fn get_flight_info_table_types(
+        &self,
+        _query: arrow_flight::sql::CommandGetTableTypes,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+        let schema = Arc::new(Schema::new(vec![field("table_type", DataType::Utf8)]));
+        Ok(flight_info_for(schema, arrow_flight::sql::CommandGetTableTypes {}.as_any().encode_to_vec(), request.into_inner()))
+    }
+
+    async fn do_get_table_types(
+        &self,
+        _query: arrow_flight::sql::CommandGetTableTypes,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>, tonic::Status> {
+        let schema = Arc::new(Schema::new(vec![field("table_type", DataType::Utf8)]));
+        Ok(tonic::Response::new(flight_stream(vec![utf8_batch(&schema, vec![vec!["TABLE".into()]])])))
+    }
+
+    async fn get_flight_info_sql_info(
+        &self,
+        query: arrow_flight::sql::CommandGetSqlInfo,
+        request: tonic::Request<arrow_flight::FlightDescriptor>,
+    ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+        use arrow_flight::sql::ProstMessageExt as _;
+        use prost::Message as _;
+        let schema = sql_info_schema();
+        Ok(flight_info_for(schema, query.as_any().encode_to_vec(), request.into_inner()))
+    }
+
+    async fn do_get_sql_info(
+        &self,
+        _query: arrow_flight::sql::CommandGetSqlInfo,
+        _request: tonic::Request<arrow_flight::Ticket>,
+    ) -> std::result::Result<tonic::Response<<Self as arrow_flight::flight_service_server::FlightService>::DoGetStream>, tonic::Status> {
+        let schema = sql_info_schema();
+        // ODBC: 17 = SQL_DATABASE_NAME, 114 = SQL_CATALOG_NAME
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datafusion::arrow::array::Int32Array::from(vec![17, 114])),
+                Arc::new(StringArray::from(vec![NSDB_CATALOG, NSDB_CATALOG])),
+            ],
+        ).map_err(|e| tonic::Status::internal(e.to_string()))?;
+        Ok(tonic::Response::new(flight_stream(vec![batch])))
+    }
+
+    async fn register_sql_info(
+        &self,
+        _id: i32,
+        _result: &arrow_flight::sql::SqlInfo,
+    ) {
+    }
+}
+
+// ---------------- pgwire (protocolo PostgreSQL) ----------------
+
+pub struct NsdbPgWire {
+    ctx: SessionContext,
+    query_parser: Arc<pgwire::api::stmt::NoopQueryParser>,
+}
+
+fn pg_type_of(dt: &DataType) -> pgwire::error::PgWireResult<pgwire::api::Type> {
+    use pgwire::api::Type;
+    Ok(match dt {
+        DataType::Utf8 => Type::VARCHAR,
+        DataType::Float64 => Type::FLOAT8,
+        DataType::Float32 => Type::FLOAT4,
+        DataType::Int64 | DataType::UInt64 => Type::INT8,
+        DataType::Int32 | DataType::UInt32 => Type::INT4,
+        DataType::Int16 | DataType::UInt16 => Type::INT2,
+        DataType::Boolean => Type::BOOL,
+        other => {
+            return Err(pgwire::error::PgWireError::UserError(Box::new(
+                pgwire::error::ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), format!("tipo não suportado no pgwire: {other}")),
+            )))
+        }
+    })
+}
+
+async fn encode_df_pg<'a>(df: datafusion::dataframe::DataFrame) -> pgwire::error::PgWireResult<pgwire::api::results::QueryResponse<'a>> {
+    encode_df_pg_fmt(df, &pgwire::api::portal::Format::UnifiedText).await
+}
+
+async fn encode_df_pg_fmt<'a>(
+    df: datafusion::dataframe::DataFrame,
+    format: &pgwire::api::portal::Format,
+) -> pgwire::error::PgWireResult<pgwire::api::results::QueryResponse<'a>> {
+    use futures::StreamExt as _;
+    use pgwire::api::results::{DataRowEncoder, FieldInfo, QueryResponse};
+    let schema = df.schema();
+    let fields = Arc::new(
+        schema.fields().iter().enumerate()
+            .map(|(i, f)| Ok(FieldInfo::new(f.name().into(), None, None, pg_type_of(f.data_type())?, format.format_for(i))))
+            .collect::<pgwire::error::PgWireResult<Vec<FieldInfo>>>()?,
+    );
+    let stream = df.execute_stream().await
+        .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
+    let fields_ref = fields.clone();
+    let pg_rows = stream.map(move |rb| {
+        let rb = rb.expect("batch do DataFusion");
+        let fields_ref = fields_ref.clone();
+        let row_stream = (0..rb.num_rows()).map(move |row| {
+            let mut encoder = DataRowEncoder::new(fields_ref.clone());
+            for col in 0..rb.num_columns() {
+                let arr = rb.column(col);
+                if arr.is_null(row) {
+                    encoder.encode_field(&None::<i32>).unwrap();
+                    continue;
+                }
+                match arr.data_type() {
+                    DataType::Utf8 => {
+                        let a = arr.as_any().downcast_ref::<StringArray>().unwrap();
+                        encoder.encode_field(&a.value(row)).unwrap();
+                    }
+                    DataType::Float64 => {
+                        let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+                        encoder.encode_field(&a.value(row)).unwrap();
+                    }
+                    DataType::Int64 => {
+                        let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                        encoder.encode_field(&a.value(row)).unwrap();
+                    }
+                    DataType::UInt64 => {
+                        let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
+                        encoder.encode_field(&(a.value(row) as i64)).unwrap();
+                    }
+                    DataType::Int32 => {
+                        let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+                        encoder.encode_field(&a.value(row)).unwrap();
+                    }
+                    other => encoder.encode_field(&format!("{other:?}")).unwrap(),
+                }
+            }
+            encoder.finish()
+        });
+        futures::stream::iter(row_stream)
+    }).flatten();
+    Ok(QueryResponse::new(fields, pg_rows))
+}
+
+#[async_trait::async_trait]
+impl pgwire::api::query::SimpleQueryHandler for NsdbPgWire {
+    async fn do_query<'a, C>(
+        &self,
+        _client: &mut C,
+        query: &'a str,
+    ) -> pgwire::error::PgWireResult<Vec<pgwire::api::results::Response<'a>>>
+    where
+        C: pgwire::api::ClientInfo + Unpin + Send + Sync,
+    {
+        use pgwire::api::results::{Response, Tag};
+        let upper = query.trim_start().to_ascii_uppercase();
+        if upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("VALUES") || upper.starts_with("SHOW") {
+            if upper.starts_with("SHOW") {
+                return Ok(vec![Response::Execution(Tag::new("OK").with_rows(0))]);
+            }
+            let df = self.ctx.sql(query).await
+                .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
+            let resp = encode_df_pg(df).await?;
+            Ok(vec![Response::Query(resp)])
+        } else if ["BEGIN", "COMMIT", "ROLLBACK", "SET"].iter().any(|k| upper.starts_with(k)) {
+            Ok(vec![Response::Execution(Tag::new("OK").with_rows(0))])
+        } else {
+            Ok(vec![Response::Error(Box::new(pgwire::error::ErrorInfo::new(
+                "ERROR".to_owned(), "XX000".to_owned(),
+                "pgwire do Neural-SGBD é somente-leitura (DataFusion): use SELECT/WITH".to_owned(),
+            )))])
+        }
+    }
+}
+
+fn portal_scalar_params(portal: &pgwire::api::portal::Portal<String>) -> Vec<ScalarValue> {
+    use pgwire::api::Type as PgType;
+    let mut out = Vec::new();
+    for i in 0..portal.parameter_len() {
+        let ty = portal.statement.parameter_types.get(i);
+        let scalar = if ty == Some(&PgType::INT8) {
+            portal.parameter::<i64>(i, &PgType::INT8).map(|v| ScalarValue::Int64(v)).ok()
+        } else if ty == Some(&PgType::INT4) {
+            portal.parameter::<i32>(i, &PgType::INT4).map(|v| ScalarValue::Int32(v)).ok()
+        } else if ty == Some(&PgType::INT2) {
+            portal.parameter::<i16>(i, &PgType::INT2).map(|v| ScalarValue::Int16(v)).ok()
+        } else if ty == Some(&PgType::FLOAT8) {
+            portal.parameter::<f64>(i, &PgType::FLOAT8).map(|v| ScalarValue::Float64(v)).ok()
+        } else if ty == Some(&PgType::BOOL) {
+            portal.parameter::<bool>(i, &PgType::BOOL).map(|v| ScalarValue::Boolean(v)).ok()
+        } else {
+            portal.parameters.get(i).and_then(|b| b.as_ref())
+                .map(|b| ScalarValue::Utf8(Some(String::from_utf8_lossy(b).into_owned())))
+        };
+        out.push(scalar.unwrap_or(ScalarValue::Null));
+    }
+    out
+}
+
+#[async_trait::async_trait]
+impl pgwire::api::query::ExtendedQueryHandler for NsdbPgWire {
+    type Statement = String;
+    type QueryParser = pgwire::api::stmt::NoopQueryParser;
+
+    fn query_parser(&self) -> Arc<Self::QueryParser> {
+        self.query_parser.clone()
+    }
+
+    async fn do_query<'a, C>(
+        &self,
+        _client: &mut C,
+        portal: &'a pgwire::api::portal::Portal<Self::Statement>,
+        _max_rows: usize,
+    ) -> pgwire::error::PgWireResult<pgwire::api::results::Response<'a>>
+    where
+        C: pgwire::api::ClientInfo + Unpin + Send + Sync,
+    {
+        use pgwire::api::results::{Response, Tag};
+        let query = portal.statement.statement.as_str();
+        let upper = query.trim_start().to_ascii_uppercase();
+        if upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("VALUES") {
+            let df = self.ctx.sql(query).await
+                .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
+            let df = df.with_param_values(portal_scalar_params(portal))
+                .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
+            let resp = encode_df_pg_fmt(df, &portal.result_column_format).await?;
+            Ok(Response::Query(resp))
+        } else {
+            Ok(Response::Execution(Tag::new("OK").with_rows(0)))
+        }
+    }
+
+    async fn do_describe<C>(
+        &self,
+        _client: &mut C,
+        target: pgwire::api::query::StatementOrPortal<'_, Self::Statement>,
+    ) -> pgwire::error::PgWireResult<pgwire::api::results::DescribeResponse>
+    where
+        C: pgwire::api::ClientInfo + Unpin + Send + Sync,
+    {
+        use pgwire::api::portal::Format;
+        use pgwire::api::results::{DescribeResponse, FieldInfo};
+        let (query, param_types, fmt) = match &target {
+            pgwire::api::query::StatementOrPortal::Statement(stmt) => (
+                stmt.statement.as_str(),
+                Some(stmt.parameter_types.clone()),
+                Format::UnifiedText,
+            ),
+            pgwire::api::query::StatementOrPortal::Portal(portal) => (
+                portal.statement.statement.as_str(),
+                None,
+                portal.result_column_format.clone(),
+            ),
+        };
+        let upper = query.trim_start().to_ascii_uppercase();
+        if !(upper.starts_with("SELECT") || upper.starts_with("WITH")) {
+            return Ok(DescribeResponse::new(param_types, Vec::new()));
+        }
+        let df = self.ctx.sql(query).await
+            .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
+        let fields = df.schema().fields().iter().enumerate()
+            .map(|(i, f)| Ok(FieldInfo::new(f.name().into(), None, None, pg_type_of(f.data_type())?, fmt.format_for(i))))
+            .collect::<pgwire::error::PgWireResult<Vec<FieldInfo>>>()?;
+        Ok(DescribeResponse::new(param_types, fields))
+    }
+}
+
+/// Sobe o servidor pgwire (trust local, somente-leitura, simple query).
+pub async fn serve_pgwire(db: &PathBuf, addr: &str) -> Result<()> {
+    use pgwire::api::auth::noop::NoopStartupHandler;
+    use pgwire::api::{MakeHandler, StatelessMakeHandler};
+    use pgwire::tokio::process_socket;
+    let handler = Arc::new(NsdbPgWire {
+        ctx: build_context(db)?,
+        query_parser: Arc::new(pgwire::api::stmt::NoopQueryParser::new()),
+    });
+    let processor = Arc::new(StatelessMakeHandler::new(handler.clone()));
+    let placeholder = Arc::new(StatelessMakeHandler::new(handler));
+    let authenticator = Arc::new(StatelessMakeHandler::new(Arc::new(NoopStartupHandler)));
+    let listener = tokio::net::TcpListener::bind(addr).await
+        .with_context(|| format!("bind pgwire {addr}"))?;
+    println!("Neural-SGBD pgwire → postgresql://{addr} (db: {}, somente-leitura)", db.display());
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let authenticator_ref = authenticator.make();
+        let processor_ref = processor.make();
+        let placeholder_ref = placeholder.make();
+        tokio::spawn(async move {
+            let _ = process_socket(socket, None, authenticator_ref, processor_ref, placeholder_ref).await;
+        });
+    }
+}
+
+/// Sobe o servidor Arrow Flight SQL (bloqueante até encerrar o processo).
+pub async fn serve_flight(db: &PathBuf, addr: &str) -> Result<()> {
+    let service = NsdbFlightSql::new(db)?;
+    let server = arrow_flight::flight_service_server::FlightServiceServer::new(service);
+    let addr: std::net::SocketAddr = addr.parse().context("endereço Flight inválido")?;
+    println!("Neural-SGBD Flight SQL → grpc://{addr} (db: {})", db.display());
+    tonic::transport::Server::builder()
+        .add_service(server)
+        .serve(addr)
+        .await
+        .context("servidor Flight")?;
+    Ok(())
+}
+
+/// Formatador texto mínimo (estilo psql) para os tipos usados nos schemas.
+fn batches_to_string(batches: &[RecordBatch]) -> String {
+    use datafusion::arrow::array::*;
+    let mut out = String::new();
+    for batch in batches {
+        let cols: Vec<String> = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        out.push_str(&cols.join(" | "));
+        out.push('\n');
+        out.push_str(&cols.iter().map(|c| "-".repeat(c.len())).collect::<Vec<_>>().join("-+-"));
+        out.push('\n');
+        for row in 0..batch.num_rows() {
+            let mut cells = Vec::new();
+            for (ci, col) in batch.columns().iter().enumerate() {
+                let cell = match col.data_type() {
+                    DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(|a| if a.is_null(row) { "NULL".to_string() } else { a.value(row).to_string() }).unwrap_or_default(),
+                    DataType::Float64 => col.as_any().downcast_ref::<Float64Array>().map(|a| format!("{:.6}", a.value(row))).unwrap_or_default(),
+                    DataType::Int64 => col.as_any().downcast_ref::<Int64Array>().map(|a| a.value(row).to_string()).unwrap_or_default(),
+                    DataType::Int32 => col.as_any().downcast_ref::<Int32Array>().map(|a| a.value(row).to_string()).unwrap_or_default(),
+                    DataType::UInt64 => col.as_any().downcast_ref::<UInt64Array>().map(|a| a.value(row).to_string()).unwrap_or_default(),
+                    dt => format!("{:?}", dt),
+                };
+                let _ = ci;
+                cells.push(cell);
+            }
+            out.push_str(&cells.join(" | "));
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(0 linhas)\n");
+    }
+    out
+}

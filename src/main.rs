@@ -1,0 +1,593 @@
+mod service;
+mod web;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use neuralsgbd_catalog::Catalog;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "nsdb", version, about = "Neural-SGBD — SGBD nativo para neurodados/BCI (motor HTAP multi-modal)")]
+struct Cli {
+    /// Diretório do banco (catalog.sqlite + wal/ + segments/)
+    #[arg(long, default_value = "neural-db")]
+    db: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Inicializa um banco vazio (catálogo + diretórios)
+    Init,
+    /// Shell interativo estilo duckdb (SQL do catálogo + SIGNAL_WINDOWS)
+    Shell,
+    /// Sobe a interface visual web (dashboard, sinal, qualidade, consultas)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")] host: String,
+        #[arg(long, default_value_t = 7878)] port: u16,
+        #[arg(long, default_value = "node-1")] node_id: String,
+        /// Peers do cluster, separados por vírgula: http://host:porta,...
+        #[arg(long, default_value = "")] peers: String,
+    },
+    /// Ingere EEG sintético determinístico (WAL + segmentos + catálogo)
+    IngestSynthetic {
+        #[arg(long, default_value = "sess-demo-001")] session: String,
+        #[arg(long, default_value = "S01")] subject: String,
+        #[arg(long, default_value = "MI_FES_STROKE")] protocol: String,
+        #[arg(long, default_value_t = 64)] channels: usize,
+        #[arg(long, default_value_t = 1000)] rate: usize,
+        #[arg(long, default_value_t = 10)] seconds: usize,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
+        #[arg(long, default_value_t = 42)] seed: u64,
+        /// Peers do cluster para replicar os segmentos (http://host:porta,...)
+        #[arg(long, default_value = "")] peers: String,
+    },
+    /// Importa EDF/EDF+ (ex.: PhysioNet eegmmidb) para WAL+segmentos+catálogo
+    ImportEdf {
+        #[arg(long)] file: PathBuf,
+        #[arg(long, default_value = "sess-edf-001")] session: String,
+        #[arg(long, default_value = "S001")] subject: String,
+        #[arg(long, default_value = "EEGMMI")] protocol: String,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
+        #[arg(long, default_value = "")] peers: String,
+    },
+    /// Lista segmentos (com join de sujeito) e tamanhos
+    Segments {
+        #[arg(long)] session: Option<String>,
+    },
+    /// SIGNAL_WINDOWS com pruning por zone map
+    QueryWindows {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 1.0)] duration_s: f64,
+        #[arg(long, default_value_t = 1.0)] step_s: f64,
+        #[arg(long, default_value_t = 0.01)] max_clipping: f64,
+        /// Imprime resultado completo em JSON
+        #[arg(long)] json: bool,
+        /// Peers do cluster para fan-out da consulta (http://host:porta,...)
+        #[arg(long, default_value = "")] peers: String,
+    },
+    /// Verifica CRC de WALs e segmentos
+    Verify,
+    /// Trunca caudas corrompidas de WAL (após crash/kill -9)
+    Recover,
+    /// Backup consistente completo para um novo diretório de banco
+    Backup {
+        #[arg(long)] to: PathBuf,
+    },
+    /// Grava de um equipamento/fonte: synthetic | csv:<path> | openbci-udp:<addr> | openbci-serial:<porta>
+    Record {
+        #[arg(long)] source: String,
+        #[arg(long, default_value = "sess-rec-001")] session: String,
+        #[arg(long, default_value = "S01")] subject: String,
+        #[arg(long, default_value = "RECORD")] protocol: String,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
+        #[arg(long, default_value_t = 0.0)] max_seconds: f64,
+        // parâmetros da fonte sintética / CSV
+        #[arg(long, default_value_t = 8)] channels: usize,
+        #[arg(long, default_value_t = 250)] rate: usize,
+        #[arg(long, default_value_t = 10)] seconds: usize,
+        /// Replay CSV em tempo real (ritmo de dispositivo; p/ simulações)
+        #[arg(long)] pace: bool,
+    },
+    /// Lista equipamentos/conectores suportados e como conectar
+    Devices,
+    /// ALIGN_NEAREST: alinha a sessão secundária à timeline/grade da primária
+    Align {
+        #[arg(long)] primary: String,
+        #[arg(long)] secondary: String,
+        #[arg(long)] target_rate: Option<f64>,
+    },
+    /// SPLIT BY subject_id determinístico (treino/teste por sujeito)
+    Split {
+        #[arg(long, default_value_t = 0.8)] ratio: f64,
+        #[arg(long, default_value_t = 42)] seed: u64,
+    },
+    /// SQL completo via DataFusion (build --features datafusion):
+    /// tabelas subjects/sessions/assessments/segments/signal/signal_windows
+    Sql {
+        query: String,
+    },
+    /// Servidor Arrow Flight SQL (build --features datafusion)
+    Flight {
+        #[arg(long, default_value = "127.0.0.1:7879")] addr: String,
+    },
+    /// Servidor pgwire (protocolo PostgreSQL, somente-leitura; build --features datafusion)
+    #[command(name = "pgwire", alias = "pg-wire")]
+    PgWire {
+        #[arg(long, default_value = "127.0.0.1:5433")] addr: String,
+    },
+    /// Anota um evento de protocolo (cue/trial/estimulação/modo) — append-only versionado
+    Annotate {
+        #[arg(long)] session: String,
+        /// Segundos desde o início da sessão (device clock)
+        #[arg(long, default_value_t = 0.0)] at_seconds: f64,
+        #[arg(long, default_value = "event")] kind: String,
+        #[arg(long, default_value = "{}")] payload: String,
+        #[arg(long)] supersedes: Option<String>,
+    },
+    /// Lista anotações de uma sessão
+    Annotations {
+        #[arg(long)] session: String,
+    },
+    /// Últimos frames do WAL (leitura closed-loop recente, pré-flush)
+    Tail {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 10)] frames: usize,
+    },
+    /// Registra unidade neural isolada (pós spike-sorting)
+    UnitRegister {
+        #[arg(long)] session: String,
+        #[arg(long)] channel: String,
+        #[arg(long, default_value = "")] area: String,
+        #[arg(long)] quality: Option<f64>,
+    },
+    /// Lista unidades de uma sessão
+    UnitList {
+        #[arg(long)] session: String,
+    },
+    /// Adiciona spikes (offsets em segundos, separados por vírgula)
+    SpikeAdd {
+        #[arg(long)] unit: String,
+        #[arg(long)] at_seconds: String,
+    },
+    /// Lista spikes de uma unidade
+    SpikeList {
+        #[arg(long)] unit: String,
+        #[arg(long, default_value_t = 20)] limit: usize,
+    },
+    /// Registra pulso de estimulação (ICMS/FES/DCS)
+    PulseAdd {
+        #[arg(long)] session: String,
+        #[arg(long)] at_seconds: f64,
+        #[arg(long)] channel: String,
+        #[arg(long)] amplitude_ua: Option<f64>,
+        #[arg(long)] freq_hz: Option<f64>,
+        #[arg(long)] width_ms: Option<f64>,
+    },
+    /// Lista pulsos de estimulação de uma sessão
+    PulseList {
+        #[arg(long)] session: String,
+    },
+    /// Replica segmentos de uma sessão para peers do cluster (resync)
+    Replicate {
+        #[arg(long)] session: String,
+        #[arg(long, default_value = "")] peers: String,
+    },
+    /// Registra uma escala clínica longitudinal (WISCI, ASIA, Fugl-Meyer…)
+    Assess {
+        #[arg(long)] subject: String,
+        #[arg(long)] scale: String,
+        #[arg(long)] score: f64,
+    },
+    /// Benchmark de ingestão (sintético): vazão, compressão, WAL
+    Bench {
+        #[arg(long, default_value_t = 256)] channels: usize,
+        #[arg(long, default_value_t = 20000)] rate: usize,
+        #[arg(long, default_value_t = 2)] seconds: usize,
+    },
+}
+
+fn print_json<T: serde::Serialize>(v: &T) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+/// REPL estilo duckdb — subconjunto SQL do catálogo + SIGNAL_WINDOWS.
+/// SQL completo (planner) é Fase 4/DataFusion (ADR-0009).
+fn run_shell(db: &PathBuf) -> Result<()> {
+    use std::io::Write;
+    println!("Neural-SGBD shell · banco: {} · digite .help ou .exit", db.display());
+    let stdin = std::io::stdin();
+    loop {
+        print!("nsdb> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let q = line.trim();
+        if q.is_empty() { continue; }
+        match q {
+            ".exit" | ".quit" => break,
+            ".help" => {
+                println!("  .tables                 tabelas do catálogo e contagens");
+                println!("  .status                 status resumido (JSON)");
+                println!("  SELECT * FROM segments|sessions|subjects|assessments [WHERE col='valor']");
+                println!("  SIGNAL_WINDOWS('sess', duration=1, step=1)   janelas c/ pruning");
+                println!("  .exit                   sair");
+                continue;
+            }
+            ".tables" => {
+                let st = service::status(db)?;
+                println!("subjects={} sessions={} segments={} (wal {} arquivos)",
+                    st.subjects, st.sessions, st.segments, st.wal_files);
+                continue;
+            }
+            ".status" => { print_json(&service::status(db)?); continue; }
+            _ => {}
+        }
+        if let Err(e) = shell_query(db, q) {
+            eprintln!("erro: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn shell_query(db: &PathBuf, q: &str) -> Result<()> {
+    let upper = q.to_ascii_uppercase();
+    let catalog = Catalog::open(db)?;
+    if upper.starts_with("SIGNAL_WINDOWS") {
+        let session = q.split('\'').nth(1).unwrap_or("");
+        let num_after = |kw: &str| -> f64 {
+            upper.split(kw).nth(1)
+                .and_then(|s| s.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.').split(|c: char| !c.is_ascii_digit() && c != '.').next())
+                .and_then(|s| s.parse().ok()).unwrap_or(1.0)
+        };
+        let r = service::query_windows(db, session, num_after("DURATION"), num_after("STEP"), 0.01)?;
+        println!("EXPLAIN: {} bloco(s) lido(s), {} podado(s)", r.explain.blocks_read, r.explain.blocks_pruned);
+        for w in &r.windows {
+            println!("seg#{} janela {} · amostra {} · {} canais · RMS {:.1}",
+                w.segment_seq, w.window_index, w.start_sample, w.channels_used, w.mean_rms);
+        }
+        return Ok(());
+    }
+    if upper.starts_with("SELECT") {
+        let table = upper.split("FROM").nth(1).unwrap_or("")
+            .trim().split_whitespace().next().unwrap_or("").trim_end_matches(';').to_ascii_lowercase();
+        let where_val = |col: &str| -> Option<String> {
+            let pos = upper.find(&format!("{col}="))?;
+            q[pos + col.len() + 1..].split('\'').nth(1).map(|s| s.to_string())
+        };
+        match table.as_str() {
+            "segments" => {
+                for s in catalog.list_segments(where_val("SESSION_ID").as_deref())? {
+                    println!("#{} {} · {} · {}ch · {} amostras · {}kB→{}kB",
+                        s.seq, s.file_name, s.subject_id, s.n_channels, s.n_samples,
+                        s.bytes_raw / 1024, s.bytes_compressed / 1024);
+                }
+            }
+            "subjects" => for s in catalog.list_subjects()? { println!("{} · {} · {}", s.subject_id, s.label, s.protocol); },
+            "sessions" => for s in catalog.list_sessions()? {
+                println!("{} · {} · {} · {}Hz", s.session_id, s.subject_id, s.protocol, s.sample_rate_hz);
+            },
+            "assessments" => for a in catalog.list_assessments(where_val("SUBJECT_ID").as_deref())? {
+                println!("{} · {} = {:?}", a.subject_id, a.scale, a.score);
+            },
+            _ => eprintln!("tabela não suportada no shell MVP: {table} (segments|sessions|subjects|assessments)"),
+        }
+        return Ok(());
+    }
+    eprintln!("comando não suportado no shell MVP — tente .help");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    // SIGPIPE padrão do Unix: `nsdb segments | head` deve terminar em silêncio, sem panic
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let cli = Cli::parse();
+    let db = cli.db;
+    match cli.cmd {
+        Cmd::Init => {
+            let _ = Catalog::open(&db).context("inicializar catálogo")?;
+            std::fs::create_dir_all(service::wal_dir(&db))?;
+            std::fs::create_dir_all(service::seg_dir(&db))?;
+            println!("Banco inicializado em {}", db.display());
+            println!("  UI visual:  nsdb --db {} serve", db.display());
+        }
+        Cmd::Serve { host, port, node_id, peers } => {
+            let peers: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            web::serve(db, &host, port, &node_id, peers)?;
+        }
+        Cmd::Shell => {
+            run_shell(&db)?;
+        }
+        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers } => {
+            let opts = service::IngestOpts {
+                session_id: session, subject_id: subject, protocol,
+                channels, sample_rate_hz: rate, seconds, flush_seconds,
+                frame_samples: 256,
+                seed, sync_wal: true, wal_sync_every_frames: 1, amplitude: 8000.0,
+            };
+            let report = service::ingest_synthetic(&db, &opts)?;
+            print_json(&report);
+            let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            if !peer_list.is_empty() {
+                let n = web::replicate_segments(&db, &report.session_id, &report.subject_id, &opts.protocol, &peer_list)?;
+                eprintln!("cluster: {n} cópia(s) de segmento replicadas para peers");
+            }
+            eprintln!("WAL durável + {} segmento(s) imutáveis. UI: nsdb --db {} serve",
+                report.segments.len(), db.display());
+        }
+        Cmd::ImportEdf { file, session, subject, protocol, flush_seconds, peers } => {
+            let report = service::import_edf(&db, &file, &session, &subject, &protocol, flush_seconds)?;
+            print_json(&report);
+            let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            if !peer_list.is_empty() {
+                let n = web::replicate_segments(&db, &report.session_id, &report.subject_id, &protocol, &peer_list)?;
+                eprintln!("cluster: {n} cópia(s) de segmento replicadas para peers");
+            }
+        }
+        Cmd::Segments { session } => {
+            let segs = service::segments_with_quality(&db, session.as_deref())?;
+            if segs.is_empty() {
+                println!("(nenhum segmento — rode ingest-synthetic)");
+            }
+            for s in &segs {
+                let ratio = if s.row.bytes_compressed > 0 { s.row.bytes_raw as f64 / s.row.bytes_compressed as f64 } else { 0.0 };
+                println!("#{} {} · {} · {}ch × {} amostras · {:.1}× compressão · {} KB→{} KB",
+                    s.row.seq, s.row.file_name, s.row.subject_id, s.row.n_channels, s.row.n_samples,
+                    ratio, s.row.bytes_raw / 1024, s.row.bytes_compressed / 1024);
+                let bad: Vec<&str> = s.blocks.iter()
+                    .filter(|b| b.stats.flatline || b.stats.clipping_ratio > 0.01)
+                    .map(|b| b.channel.as_str()).collect();
+                if !bad.is_empty() {
+                    println!("   ⚠ canais com problema de qualidade: {}", bad.join(", "));
+                }
+            }
+            println!("total: {} segmento(s)", segs.len());
+        }
+        Cmd::QueryWindows { session, duration_s, step_s, max_clipping, json, peers } => {
+            let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            let r = if peer_list.is_empty() {
+                service::query_windows(&db, &session, duration_s, step_s, max_clipping)?
+            } else {
+                web::cluster_query_windows(&db, &peer_list, &session, duration_s, step_s, max_clipping)?
+            };
+            if json {
+                print_json(&r);
+            } else {
+                println!("EXPLAIN: {} segmento(s) · {} blocos lidos · {} podados por zone map (clipping>{} ou flatline)",
+                    r.explain.segments, r.explain.blocks_read, r.explain.blocks_pruned, max_clipping);
+                for w in &r.windows {
+                    println!("seg#{} janela {:>3} · amostra {:>7} · {} canais · RMS {:.1} · clipping {:.3}% · alfa(8–13Hz) {:.1}",
+                        w.segment_seq, w.window_index, w.start_sample, w.channels_used,
+                        w.mean_rms, w.max_clipping_ratio * 100.0, w.bandpower_mean[2]);
+                }
+                if r.windows.is_empty() {
+                    println!("(nenhuma janela passou nos critérios)");
+                }
+            }
+        }
+        Cmd::Verify => {
+            let results = service::verify_db(&db)?;
+            let mut fails = 0;
+            let mut keys: Vec<&String> = results.keys().collect();
+            keys.sort();
+            for k in keys {
+                let v = &results[k];
+                println!("{k}: {v}");
+                if v.starts_with("FALHA") { fails += 1; }
+            }
+            if fails > 0 {
+                anyhow::bail!("{fails} verificação(ões) falharam");
+            }
+        }
+        Cmd::Backup { to } => {
+            let results = service::backup_db(&db, &to)?;
+            let bad = results.values().filter(|v| v.starts_with("FALHA")).count();
+            println!("backup criado em {} ({} itens verificados, {} falhas)", to.display(), results.len(), bad);
+            if bad > 0 { anyhow::bail!("backup com verificações falhando"); }
+        }
+        Cmd::Recover => {
+            let out = service::recover_db(&db)?;
+            for (name, removed) in &out {
+                if *removed > 0 {
+                    println!("{name}: truncados {removed} byte(s) de cauda corrupta");
+                } else {
+                    println!("{name}: íntegro");
+                }
+            }
+            if out.is_empty() { println!("(nenhum WAL encontrado)"); }
+        }
+        Cmd::Record { source, session, subject, protocol, flush_seconds, max_seconds, channels, rate, seconds, pace } => {
+            use neuralsgbd_connectors::NeuroSource;
+            let mut src: Box<dyn NeuroSource> = if source == "synthetic" {
+                Box::new(neuralsgbd_connectors::SyntheticSource::new(channels, rate as f64, seconds, 256))
+            } else if let Some(path) = source.strip_prefix("csv:") {
+                let csv = if pace {
+                    neuralsgbd_connectors::CsvSource::open_paced(path, rate as f64, 64)
+                } else {
+                    neuralsgbd_connectors::CsvSource::open(path, rate as f64, 256)
+                };
+                Box::new(csv.with_context(|| format!("abrir CSV {path}"))?)
+            } else if let Some(addr) = source.strip_prefix("openbci-udp:") {
+                Box::new(neuralsgbd_connectors::OpenBciUdpSource::bind(addr)
+                    .with_context(|| format!("bind UDP {addr} (configure o WiFi Shield para este endereço)"))?)
+            } else if let Some(dev) = source.strip_prefix("openbci-serial:") {
+                #[cfg(feature = "serial")]
+                {
+                    Box::new(neuralsgbd_connectors::OpenBciSerialSource::open(dev)
+                        .with_context(|| format!("abrir serial {dev}"))?)
+                }
+                #[cfg(not(feature = "serial"))]
+                {
+                    let _ = dev;
+                    anyhow::bail!("fonte serial requer build com --features serial (requer libudev no Linux)");
+                }
+            } else {
+                anyhow::bail!("--source desconhecido: {source}\nuse synthetic | csv:<path> | openbci-udp:<addr> | openbci-serial:<porta>");
+            };
+            let report = service::record_from_source(&db, &session, &subject, &protocol, src.as_mut(), flush_seconds, max_seconds)?;
+            print_json(&report);
+        }
+        Cmd::Devices => {
+            println!("Equipamentos/conectores (docs/EQUIPAMENTOS.md):\n");
+            for d in neuralsgbd_connectors::supported_devices() {
+                println!("· {} [{}]\n  conexão: {}\n  {}", d.name, d.id, d.connection, d.detail);
+            }
+            println!("\nexemplos:");
+            println!("  nsdb --db meu.nsdb record --source openbci-serial:/dev/ttyUSB0 --session s1");
+            println!("  nsdb --db meu.nsdb record --source openbci-udp:0.0.0.0:12345 --session s1");
+            println!("  nsdb --db meu.nsdb record --source csv:export.csv --rate 250 --session s1");
+        }
+        Cmd::Align { primary, secondary, target_rate } => {
+            let r = service::align_sessions(&db, &primary, &secondary, target_rate)?;
+            println!("ALIGN_NEAREST({secondary} → grade de {primary})");
+            println!("  primário {}Hz · secundário {}Hz · alvo {}Hz", r.primary_rate_hz, r.secondary_rate_hz, r.target_rate_hz);
+            println!("  overlap de ingestão: {}..{} ns", r.overlap_start_ingest_ns, r.overlap_end_ingest_ns);
+            println!("  amostras alinhadas: {} · {} canais secundários · RMS médio alinhado {:.1}",
+                r.output_samples, r.secondary_channels, r.secondary_aligned_mean_rms);
+        }
+        Cmd::Split { ratio, seed } => {
+            let r = service::split_by_subject(&db, ratio, seed)?;
+            println!("SPLIT BY subject RATIO ({ratio}, {}) SEED {seed}", 1.0 - ratio);
+            println!("  treino: {} sujeitos {:?} · {} sessões", r.train_subjects.len(), r.train_subjects, r.train_sessions.len());
+            println!("  teste : {} sujeitos {:?} · {} sessões", r.test_subjects.len(), r.test_subjects, r.test_sessions.len());
+        }
+        Cmd::Sql { query } => {
+            #[cfg(feature = "datafusion")]
+            {
+                let rt = tokio::runtime::Runtime::new()?;
+                let out = rt.block_on(neuralsgbd_datafusion::run_sql(&db, &query))?;
+                print!("{out}");
+            }
+            #[cfg(not(feature = "datafusion"))]
+            {
+                let _ = &query;
+                anyhow::bail!("SQL/DataFusion requer build com --features datafusion (binário padrão é leve, sem DataFusion)");
+            }
+        }
+        Cmd::Flight { addr } => {
+            #[cfg(feature = "datafusion")]
+            {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(neuralsgbd_datafusion::serve_flight(&db, &addr))?;
+            }
+            #[cfg(not(feature = "datafusion"))]
+            {
+                let _ = &addr;
+                anyhow::bail!("Flight SQL requer build com --features datafusion");
+            }
+        }
+        Cmd::PgWire { addr } => {
+            #[cfg(feature = "datafusion")]
+            {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(neuralsgbd_datafusion::serve_pgwire(&db, &addr))?;
+            }
+            #[cfg(not(feature = "datafusion"))]
+            {
+                let _ = &addr;
+                anyhow::bail!("pgwire requer build com --features datafusion");
+            }
+        }
+        Cmd::Annotate { session, at_seconds, kind, payload, supersedes } => {
+            let version = service::add_annotation(&db, &session, at_seconds, &kind, &payload, supersedes.as_deref())?;
+            println!("anotação registrada: sessão={session} t={at_seconds}s kind={kind} versão={version}");
+        }
+        Cmd::Annotations { session } => {
+            let catalog = Catalog::open(&db)?;
+            let anns = catalog.list_annotations(&session)?;
+            if anns.is_empty() { println!("(nenhuma anotação)"); }
+            for a in anns {
+                println!("v{} · t={}ns · {} · {} · supersedes={:?}",
+                    a.version, a.device_ts_ns, a.kind, a.payload_json, a.supersedes_id);
+            }
+        }
+        Cmd::Tail { session, frames } => {
+            let tail = service::tail_frames(&db, &session, frames)?;
+            for f in &tail {
+                println!("seq {} · device {}ns · ingest {}ns · {}ch×{} · RMS {:.1}",
+                    f.seq, f.device_ts_ns, f.ingest_ts_ns, f.n_channels, f.n_samples, f.mean_rms);
+            }
+            if tail.is_empty() { println!("(WAL vazio ou inexistente para {session})"); }
+        }
+        Cmd::UnitRegister { session, channel, area, quality } => {
+            let u = service::register_unit(&db, &session, &channel, &area, quality)?;
+            println!("unidade {} · canal {} · área '{}' · sessão {}", u.unit_id, u.channel_name, u.area, u.session_id);
+        }
+        Cmd::UnitList { session } => {
+            let catalog = Catalog::open(&db)?;
+            for u in catalog.list_units(&session)? {
+                println!("{} · {} · área '{}' · qualidade {:?}", u.unit_id, u.channel_name, u.area, u.sorting_quality);
+            }
+        }
+        Cmd::SpikeAdd { unit, at_seconds } => {
+            let offsets: Vec<f64> = at_seconds.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            let n = service::add_spikes_seconds(&db, &unit, &offsets)?;
+            println!("{n} spike(s) registrados em {unit}");
+        }
+        Cmd::SpikeList { unit, limit } => {
+            let catalog = Catalog::open(&db)?;
+            for (d, g) in catalog.list_spikes(&unit, limit)? {
+                println!("device {d}ns · ingest {g}ns");
+            }
+        }
+        Cmd::PulseAdd { session, at_seconds, channel, amplitude_ua, freq_hz, width_ms } => {
+            let p = service::add_pulse_at(&db, &session, at_seconds, &channel, amplitude_ua, freq_hz, width_ms)?;
+            println!("pulso {} · t={}s · canal {} · {}µA @{}Hz", p.pulse_id, at_seconds, p.channel_name,
+                p.amplitude_ua.map(|v| v.to_string()).unwrap_or_default(), p.freq_hz.map(|v| v.to_string()).unwrap_or_default());
+        }
+        Cmd::PulseList { session } => {
+            let catalog = Catalog::open(&db)?;
+            for p in catalog.list_pulses(&session)? {
+                println!("{} · t={}ns · canal {} · {:?}µA · {:?}Hz · {:?}ms", p.pulse_id, p.device_ts_ns, p.channel_name, p.amplitude_ua, p.freq_hz, p.width_ms);
+            }
+        }
+        Cmd::Replicate { session, peers } => {
+            let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            if peer_list.is_empty() { anyhow::bail!("--peers vazio"); }
+            let catalog = Catalog::open(&db)?;
+            let subject = catalog.list_segments(Some(&session))?.first().map(|s| s.subject_id.clone())
+                .context("sessão sem segmentos para replicar")?;
+            let protocol = catalog.list_sessions()?.iter().find(|s| s.session_id == session)
+                .map(|s| s.protocol.clone()).unwrap_or_else(|| "CLUSTER_REPLICA".into());
+            let n = web::replicate_segments(&db, &session, &subject, &protocol, &peer_list)?;
+            println!("replicate: {n} cópia(s) de segmento entregues (sessão {session})");
+        }
+        Cmd::Assess { subject, scale, score } => {
+            let catalog = Catalog::open(&db)?;
+            catalog.upsert_subject(&subject, &subject, "")?;
+            let id = format!("as-{}-{}", subject, std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            catalog.add_assessment(&neuralsgbd_catalog::Assessment {
+                assessment_id: id, subject_id: subject.clone(), scale: scale.clone(),
+                score: Some(score), assessed_at: String::new(), metadata_json: "{}".into(),
+            })?;
+            println!("{scale}={score} registrado para {subject} (join longitudinal com sessões habilitado)");
+        }
+        Cmd::Bench { channels, rate, seconds } => {
+            let opts = service::IngestOpts {
+                session_id: format!("bench-{}ch-{}hz", channels, rate),
+                subject_id: "BENCH".into(), protocol: "BENCH".into(),
+                channels, sample_rate_hz: rate, seconds,
+                frame_samples: 256, flush_seconds: 4, seed: 7,
+                sync_wal: false, wal_sync_every_frames: 0, amplitude: 8000.0,
+            };
+            let r = service::ingest_synthetic(&db, &opts)?;
+            let ratio = if r.segments.is_empty() { 0.0 } else {
+                r.segments.iter().map(|s| s.compression_ratio).sum::<f64>() / r.segments.len() as f64
+            };
+            println!("=== BENCH ingestão sintética (WAL sem fsync por frame; inclui geração do sinal) ===");
+            println!("canais × Hz        : {} × {} = {} (canal·amostras/s)", channels, rate, channels * rate);
+            println!("volume bruto       : {:.1} MB em {}s de sinal", r.raw_bytes as f64 / 1e6, seconds);
+            println!("vazão WAL+segmento : {:.1} MB/s ({} ms wall)", r.throughput_mb_s, r.elapsed_ms);
+            println!("compressão média   : {:.2}× (Delta+Zstd)", ratio);
+            println!("WAL                : {:.1} MB · drift estimado {:.1} ppm", r.wal_bytes as f64 / 1e6, r.clock_drift_ppm);
+        }
+    }
+    Ok(())
+}

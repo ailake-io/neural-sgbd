@@ -1,0 +1,14 @@
+[package]
+name = "neuralsgbd-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neuralsgbd-core = { path = "../neuralsgbd-core" }
+neuralsgbd-dsp = { path = "../neuralsgbd-dsp" }
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+zstd = "0.13"
+thiserror.workspace = true

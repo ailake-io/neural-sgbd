@@ -1,0 +1,12 @@
+/target/
+/neural-db/
+*.nsdb/
+*.nsdb-*/
+nodeA.nsdb/
+nodeB.nsdb/
+vazio.nsdb/
+lsl.csv
+# Datasets de teste: re-baixáveis com datasets/download.sh (não versionar binários)
+datasets/eegmmidb-S001/*.edf
+*.log
+.DS_Store
