@@ -34,7 +34,7 @@
 - [x] UDAF `bandpower(value,rate,lo,hi)` registrada no DataFusion (testada em SQL);
       CAR via window `avg(...) OVER (PARTITION BY session, sample_idx)` documentado
 - [x] Apache Arrow Flight SQL: servidor `nsdb flight` + cliente de teste (`examples/flight_client.rs`, 2 linhas ✔)
-- [x] pgwire: servidor `nsdb pgwire` somente-leitura, provado com `psql` real (simple query; extended = placeholder)
+- [x] pgwire: servidor `nsdb pgwire` somente-leitura com simple **e extended** query protocol (provado com `psql \bind` + parâmetros tipados); metadados Flight SQL idem. Pendente: `PREPARE` via simple query (stateless) e prepared statements Flight
 - [~] Consulta-alvo da proposta: equivalente executável via SQL (`signal_windows`+JOINs+UDAF);
       forma literal NeuroSQL (`SIGNAL_WINDOWS(...)` como UDTF) segue pendente (DataFusion 44 não tem UDTF estável)
 
