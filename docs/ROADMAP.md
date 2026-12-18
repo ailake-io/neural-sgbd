@@ -16,16 +16,16 @@
 
 ## Fase 2 — Compressão/índices experimentais
 - [ ] LPC vs Delta vs Delta-of-Delta: benchmark de razão×CPU em EEG real (EDF público)
-- [ ] LZ4 frame p/ blocos quentes; Zstd nível adaptativo por taxa
-- [ ] Bitmap `missing_channels` explícito no header; zone maps agregados por sessão
+- [~] Zstd nível adaptativo por tamanho de bloco (feito); LZ4 frame p/ blocos quentes pendente
+- [x] Bitmap `missing_channels` no header (canais podados/ausentes); zone maps agregados por sessão pendentes
 - [ ] `EXPLAIN ANALYZE` textual (blocos lidos/pulados, bytes) — base já sai em `query-windows --explain`
 
 ## Fase 3 — Multi-modal e importadores
 - [x] `ALIGN_NEAREST` multi-taxa/multi-stream via timeline de ingestão (`nsdb align`, DSP testado)
 - [x] Importador EDF/EDF+ (+anotações TAL); CSV via conector `record`
-- [ ] Importadores BDF, Zarr (leitura)
+- [x] Importador BDF (24-bit); Zarr (leitura) pendente
 - [x] `SPLIT BY subject_id RATIO SEED` determinístico (`nsdb split`)
-- [ ] Anotações: consulta `AS OF` (versionamento append-only já existe)
+- [x] Anotações: consulta `AS OF` + CLI `annotate`/`annotations --as-of`
 
 ## Fase 4 — SQL & rede
 - [x] Apache DataFusion (feature `datafusion`, crate `neuralsgbd-datafusion`): tabelas do catálogo
@@ -39,11 +39,11 @@
       forma literal NeuroSQL (`SIGNAL_WINDOWS(...)` como UDTF) segue pendente (DataFusion 44 não tem UDTF estável)
 
 ## Fase 5 — Benchmarks & otimização
-- [~] Benchmark comparativo nsdb vs EDF direto executado (`scripts/bench_compare.py`, ver `docs/BENCHMARKS.md`);
-      suíte completa vs PostgreSQL/TimescaleDB/DuckDB/Zarr pendente (não executada aqui)
-- [~] Somas parciais (4 acumuladores) em `channel_stats`; SIMD explícito AVX2/NEON pendente
-- [ ] io_uring (Linux) atrás de trait de I/O; HNSW cross-subject
-- [ ] Python SDK via PyO3/Maturin
+- [~] Benchmarks executados: nsdb vs EDF cru, DuckDB, PostgreSQL 18 e TimescaleDB (`scripts/bench_compare*.py`); vs Zarr pendente
+- [x] SIMD AVX2 em delta_encode/somas de channel_stats (fallback escalar; 7.3× no delta); NEON/FFT vetorizada pendentes
+- [ ] io_uring (Linux): desenho pronto em `docs/SCALE_DESIGN.md` (kernel deste ambiente habilitado), implementação pendente
+- [x] HNSW cross-window (`nsdb similar`, hnsw_rs sobre bandpower); cross-subject/multi-sessão pendente
+- [x] Python SDK via PyO3/Maturin (`python/`, provado no CPython 3.14)
 
 ## Critério de pronto por fase
 Código + testes automatizados + benchmark reproduzível commitado em `benches/`
