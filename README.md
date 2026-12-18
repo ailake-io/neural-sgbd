@@ -25,6 +25,27 @@ Proposta original: [`7_sgbd_nativo_para_neurodados_motor_htap_multi_modal.md`](7
 | **Cluster**: nós com DB local, replicação de segmentos entre peers, consulta com fan-out deduplicado | ✅ 2 nós testados ponta-a-ponta |
 | Backup consistente (`VACUUM INTO` + segmentos) e `verify` de integridade total | ✅ |
 
+## Executáveis (Linux / macOS / Windows)
+
+Baixe da **[Release v0.1.0](https://github.com/ailake-io/neural-sgbd/releases/tag/v0.1.0)** (com `.sha256`):
+
+| Plataforma | Arquivo | Tamanho |
+|---|---|---|
+| Linux x86_64 | `nsdb-linux-x86_64` | 4.6 MB (glibc; libzstd estática) |
+| macOS Apple Silicon | `nsdb-macos-arm64` | 3.9 MB |
+| Windows x86_64 | `nsdb-windows-x86_64.exe` | 4.0 MB |
+
+```bash
+chmod +x nsdb-linux-x86_64   # Linux/macOS
+sha256sum -c nsdb-linux-x86_64.sha256
+./nsdb-linux-x86_64 --db demo.nsdb ingest-synthetic --channels 64 --rate 250 --seconds 10
+./nsdb-linux-x86_64 --db demo.nsdb serve   # UI em http://127.0.0.1:7878
+```
+
+Notas: macOS Intel (x86_64) — o runner Intel foi aposentado pelo GitHub; build local
+com `cargo build --release` (requer Rust + `libzstd`). Novas releases: tag `v*` dispara
+o workflow `.github/workflows/release.yml` (builds nativos Win/Mac/Linux + anexa à Release).
+
 ## Build
 
 Pré-requisitos: Rust ≥1.75 e `libzstd` de desenvolvimento (`libzstd-dev` no Debian/Ubuntu,
