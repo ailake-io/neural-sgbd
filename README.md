@@ -143,6 +143,16 @@ Conformidade com o protocolo BMI do lab. Nicolelis: **[`docs/NICOLELIS_PROTOCOL.
 (mapa requisito→banco, lacunas: spike units, streaming p/ decodificadores externos,
 1000ch@30kHz num nó). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+## Python SDK (PyO3/Maturin)
+
+```bash
+pip install maturin
+maturin develop --release --manifest-path python/Cargo.toml   # ou maturin build + pip install wheel
+python3 -c "import neuralsgbd, json; db=neuralsgbd.Database('demo.nsdb'); print(db.ingest_synthetic_default(64,1000,10))"
+```
+API: `Database(path)`, `ingest_synthetic_default`, `query_windows`, `split_by_subject`,
+`register_unit`, `status` (retornos JSON) — provado no CPython 3.14.
+
 ## Limites honestos / roadmap
 
 - **SQL completo + Arrow Flight** = Fase 4 (DataFusion como adaptador; ver

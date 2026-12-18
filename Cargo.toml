@@ -60,6 +60,13 @@ libc = "0.2"
 name = "neuralsgbd"
 path = "src/lib.rs"
 
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "engine"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

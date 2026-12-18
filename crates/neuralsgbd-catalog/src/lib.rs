@@ -85,6 +85,16 @@ pub struct PulseRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecoderRow {
+    pub decoder_id: String,
+    pub name: String,
+    /// wiener | kalman | ukf | lda | svm | custom...
+    pub algorithm: String,
+    pub trained_on_session: String,
+    pub params_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentRow {
     pub segment_id: String,
     pub session_id: String,
@@ -138,6 +148,15 @@ CREATE TABLE IF NOT EXISTS spikes (
     ingest_ts_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_spikes_unit_ts ON spikes(unit_id, device_ts_ns);
+CREATE TABLE IF NOT EXISTS decoders (
+    decoder_id         TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    algorithm          TEXT NOT NULL,
+    trained_on_session TEXT NOT NULL REFERENCES sessions(session_id),
+    params_json        TEXT NOT NULL DEFAULT '{}',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_decoders_trained ON decoders(trained_on_session);
 CREATE TABLE IF NOT EXISTS stimulation_pulses (
     pulse_id      TEXT PRIMARY KEY,
     session_id    TEXT NOT NULL REFERENCES sessions(session_id),
@@ -392,6 +411,28 @@ impl Catalog {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    // ---------- registry de decodificadores ----------
+    pub fn register_decoder(&self, d: &DecoderRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO decoders(decoder_id,name,algorithm,trained_on_session,params_json) VALUES(?1,?2,?3,?4,?5)",
+            params![d.decoder_id, d.name, d.algorithm, d.trained_on_session, d.params_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_decoders(&self, trained_on_session: Option<&str>) -> Result<Vec<DecoderRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT decoder_id,name,algorithm,trained_on_session,params_json FROM decoders WHERE (?1 IS NULL OR trained_on_session=?1) ORDER BY created_at, decoder_id",
+        )?;
+        let rows = stmt.query_map(params![trained_on_session], |r| {
+            Ok(DecoderRow {
+                decoder_id: r.get(0)?, name: r.get(1)?, algorithm: r.get(2)?,
+                trained_on_session: r.get(3)?, params_json: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn create_session(&self, s: &SessionRow, clock_json: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO sessions(session_id,subject_id,rig_id,protocol,started_at,sample_rate_hz,clock_json)
@@ -481,6 +522,53 @@ impl Catalog {
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Anotações vigentes em `as_of` (created_at ≤ as_of): para cada cadeia de
+    /// versões, a mais recente até aquele instante. Semântica temporal sobre o
+    /// histórico append-only (nada é apagado; só a visão muda).
+    pub fn list_annotations_as_of(&self, session_id: &str, as_of: &str) -> Result<Vec<Annotation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT annotation_id,session_id,device_ts_ns,ingest_ts_ns,kind,payload_json,version,supersedes_id,created_at
+             FROM annotations WHERE session_id=?1 AND created_at<=?2 ORDER BY created_at, version",
+        )?;
+        let rows = stmt.query_map(params![session_id, as_of], |r| {
+            Ok((
+                Annotation {
+                    annotation_id: r.get(0)?, session_id: r.get(1)?, device_ts_ns: r.get(2)?,
+                    ingest_ts_ns: r.get(3)?, kind: r.get(4)?, payload_json: r.get(5)?,
+                    version: r.get(6)?, supersedes_id: r.get(7)?,
+                },
+                r.get::<_, String>(8)?,
+            ))
+        })?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let by_id: std::collections::HashMap<&str, &Annotation> =
+            rows.iter().map(|(a, _)| (a.annotation_id.as_str(), a)).collect();
+        let root_of = |a: &Annotation| -> String {
+            let mut cur = a;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(prev_id) = &cur.supersedes_id {
+                if !seen.insert(cur.annotation_id.clone()) {
+                    break;
+                }
+                match by_id.get(prev_id.as_str()) {
+                    Some(prev) => cur = prev,
+                    None => break,
+                }
+            }
+            cur.annotation_id.clone()
+        };
+        let mut best: std::collections::HashMap<String, &Annotation> = std::collections::HashMap::new();
+        for (a, _) in &rows {
+            let root = root_of(a);
+            let entry = best.entry(root).or_insert(a);
+            if a.version > entry.version {
+                *entry = a;
+            }
+        }
+        let mut out: Vec<Annotation> = best.into_values().cloned().collect();
+        out.sort_by(|x, y| (x.device_ts_ns, x.version).cmp(&(y.device_ts_ns, y.version)));
+        Ok(out)
     }
 
     // ---------- segments ----------
@@ -598,6 +686,29 @@ mod tests {
             freq_hz: Some(100.0), width_ms: Some(0.2), payload_json: "{}".into(),
         }).unwrap();
         assert_eq!(c.list_pulses("sess1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn anotacao_as_of_retorna_versao_vigente() {
+        let c = setup();
+        // inserts diretos com created_at controlado (cadeia v1 -> v2)
+        for (id, ver, sup, created) in [
+            ("a1", 1i64, None, "2026-01-01 10:00:00"),
+            ("a2", 2i64, Some("a1"), "2026-01-02 10:00:00"),
+        ] {
+            c.conn.execute(
+                "INSERT INTO annotations(annotation_id,session_id,device_ts_ns,ingest_ts_ns,kind,payload_json,version,supersedes_id,created_at)
+                 VALUES(?1,'sess1',100,110,'cue','{}',?2,?3,?4)",
+                params![id, ver, sup, created],
+            ).unwrap();
+        }
+        let early = c.list_annotations_as_of("sess1", "2026-01-01 12:00:00").unwrap();
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].annotation_id, "a1");
+        let late = c.list_annotations_as_of("sess1", "2026-01-03 00:00:00").unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].annotation_id, "a2");
+        assert_eq!(late[0].version, 2);
     }
 
     #[test]

@@ -414,6 +414,27 @@ fn catalog_tables(db: &PathBuf) -> DFResult<Vec<(&'static str, MemTable)>> {
             ],
         )?,
     ));
+
+    let decoders = cat.list_decoders(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "decoders",
+        memtable(
+            Schema::new(vec![
+                field("decoder_id", DataType::Utf8),
+                field("name", DataType::Utf8),
+                field("algorithm", DataType::Utf8),
+                field("trained_on_session", DataType::Utf8),
+                field("params_json", DataType::Utf8),
+            ]),
+            vec![
+                Arc::new(StringArray::from(decoders.iter().map(|d| d.decoder_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(decoders.iter().map(|d| d.name.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(decoders.iter().map(|d| d.algorithm.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(decoders.iter().map(|d| d.trained_on_session.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(decoders.iter().map(|d| d.params_json.clone()).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
     Ok(out)
 }
 
@@ -667,8 +688,8 @@ fn utf8_batch(schema: &SchemaRef, rows: Vec<Vec<String>>) -> RecordBatch {
 
 const NSDB_CATALOG: &str = "nsdb";
 const NSDB_SCHEMA: &str = "public";
-const NSDB_TABLES: [&str; 8] = [
-    "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses",
+const NSDB_TABLES: [&str; 9] = [
+    "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses", "decoders",
 ];
 
 fn list_all_units(cat: &Catalog) -> DFResult<Vec<neuralsgbd_catalog::UnitRow>> {

@@ -72,6 +72,8 @@ pub struct SegmentHeader {
     pub start_ingest_ts_ns: i64,
     pub n_channels: usize,
     pub channel_names: Vec<String>,
+    #[serde(default)]
+    pub missing_channels: Vec<String>,
     pub sample_rate_hz: f64,
     pub n_samples_per_channel: usize,
     pub clock: ClockSync,
@@ -141,6 +143,7 @@ pub fn write_segment(
         start_ingest_ts_ns: chunk.start_ingest_ts_ns,
         n_channels: chunk.n_channels(),
         channel_names: chunk.channel_names.clone(),
+        missing_channels: chunk.missing_channels.clone(),
         sample_rate_hz: chunk.sample_rate_hz,
         n_samples_per_channel: chunk.n_samples_per_channel(),
         clock,
@@ -385,6 +388,7 @@ impl SegmentReader {
         keep: F,
     ) -> io::Result<(SignalChunk, usize, usize)> {
         let mut names = Vec::new();
+        let mut missing: Vec<String> = self.header.missing_channels.clone();
         let mut data = Vec::new();
         let (mut read, mut pruned) = (0usize, 0usize);
         for block in &self.blocks {
@@ -394,12 +398,16 @@ impl SegmentReader {
                     data.extend_from_slice(&v);
                     read += 1;
                 }
-                ChannelRead::Pruned(_) => pruned += 1,
+                ChannelRead::Pruned(_) => {
+                    pruned += 1;
+                    missing.push(self.header.channel_names[block.channel_idx].clone());
+                }
             }
         }
         let chunk = SignalChunk {
             session_id: self.header.session_id.clone(),
             channel_names: names,
+            missing_channels: missing,
             sample_rate_hz: self.header.sample_rate_hz,
             start_device_ts_ns: self.header.start_device_ts_ns,
             start_ingest_ts_ns: self.header.start_ingest_ts_ns,
@@ -448,6 +456,7 @@ mod tests {
         SignalChunk {
             session_id: "sess-test".into(),
             channel_names: vec!["Fp1".into(), "Fp2".into(), "Cz".into(), "EOG1".into()],
+            missing_channels: Vec::new(),
             sample_rate_hz: 250.0,
             start_device_ts_ns: 1_000_000,
             start_ingest_ts_ns: 1_005_000,
@@ -488,6 +497,7 @@ mod tests {
         let (kept, read, pruned) = reader.read_chunk_where(|s| !s.flatline).unwrap();
         assert_eq!((read, pruned), (3, 1));
         assert_eq!(kept.channel_names, vec!["Fp1", "Fp2", "Cz"]);
+        assert_eq!(kept.missing_channels, vec!["EOG1"], "canal podado entra no bitmap de ausentes");
 
         assert_eq!(reader.verify().unwrap(), 4);
         // leituras concorrentes do mesmo segmento (imutável ⇒ sem bloqueio)

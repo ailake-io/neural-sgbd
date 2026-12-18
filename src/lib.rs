@@ -99,6 +99,10 @@ impl Database {
     pub fn add_stimulation_pulse(&self, session: &str, offset_s: f64, channel: &str, amplitude_ua: Option<f64>, freq_hz: Option<f64>, width_ms: Option<f64>) -> Result<neuralsgbd_catalog::PulseRow> {
         service::add_pulse_at(&self.path, session, offset_s, channel, amplitude_ua, freq_hz, width_ms)
     }
+
+    pub fn register_decoder(&self, name: &str, algorithm: &str, trained_on_session: &str, params_json: &str) -> Result<neuralsgbd_catalog::DecoderRow> {
+        service::register_decoder(&self.path, name, algorithm, trained_on_session, params_json)
+    }
 }
 
 impl AsRef<Path> for Database {

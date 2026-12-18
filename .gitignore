@@ -10,3 +10,5 @@ lsl.csv
 datasets/eegmmidb-S001/*.edf
 *.log
 .DS_Store
+
+python/target/

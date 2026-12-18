@@ -170,6 +170,7 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
         let chunk = SignalChunk {
             session_id: opts.session_id.clone(),
             channel_names: names.clone(),
+            missing_channels: Vec::new(),
             sample_rate_hz: opts.sample_rate_hz as f64,
             start_device_ts_ns: (off as f64 * dt) as i64,
             start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
@@ -304,6 +305,7 @@ pub fn import_edf(
         let chunk = SignalChunk {
             session_id: session_id.to_string(),
             channel_names: edf.channel_names.clone(),
+            missing_channels: Vec::new(),
             sample_rate_hz: rate,
             start_device_ts_ns: (off as f64 * dt) as i64,
             start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
@@ -447,6 +449,7 @@ pub fn record_from_source(
                 let chunk = SignalChunk {
                     session_id: session_id.to_string(),
                     channel_names: names.clone(),
+            missing_channels: Vec::new(),
                     sample_rate_hz: rate,
                     start_device_ts_ns: start_dev,
                     start_ingest_ts_ns: seg_start_ingest.unwrap_or(anchor_ingest),
@@ -926,6 +929,25 @@ pub fn add_pulse_at(
     };
     Catalog::open(db)?.add_pulse(&pulse)?;
     Ok(pulse)
+}
+
+/// Registra um decodificador treinado (reprodutibilidade treino→controle).
+pub fn register_decoder(
+    db: &Path,
+    name: &str,
+    algorithm: &str,
+    trained_on_session: &str,
+    params_json: &str,
+) -> Result<neuralsgbd_catalog::DecoderRow> {
+    let row = neuralsgbd_catalog::DecoderRow {
+        decoder_id: format!("dec-{name}-{}", nanos_now()),
+        name: name.to_string(),
+        algorithm: algorithm.to_string(),
+        trained_on_session: trained_on_session.to_string(),
+        params_json: params_json.to_string(),
+    };
+    Catalog::open(db)?.register_decoder(&row)?;
+    Ok(row)
 }
 
 #[derive(Debug, Serialize)]

@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Dependências Linux (libzstd)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev pkg-config
+
+      - name: Dependências macOS (libzstd)
+        if: runner.os == 'macOS'
+        run: |
+          brew install zstd pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix zstd)/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Dependências Windows (libzstd via vcpkg)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vcpkg install zstd:x64-windows
+          echo "PKG_CONFIG_PATH=$VCPKG_INSTALLATION_ROOT/installed/x64-windows/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Testes (workspace)
+        run: cargo test --workspace
+
+      - name: Smoke E2E (ingest + verify)
+        shell: bash
+        run: |
+          cargo build --release
+          BIN=target/release/nsdb
+          [ "${{ runner.os }}" = "Windows" ] && BIN=target/release/nsdb.exe
+          "$BIN" --db /tmp/ci-smoke ingest-synthetic --channels 8 --rate 250 --seconds 2 --session ci-smoke > /dev/null
+          "$BIN" --db /tmp/ci-smoke verify

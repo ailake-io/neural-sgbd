@@ -129,6 +129,8 @@ enum Cmd {
     /// Lista anotações de uma sessão
     Annotations {
         #[arg(long)] session: String,
+        /// Visão temporal: vigentes até 'YYYY-MM-DD HH:MM:SS' (AS OF)
+        #[arg(long)] as_of: Option<String>,
     },
     /// Últimos frames do WAL (leitura closed-loop recente, pré-flush)
     Tail {
@@ -173,6 +175,17 @@ enum Cmd {
     Replicate {
         #[arg(long)] session: String,
         #[arg(long, default_value = "")] peers: String,
+    },
+    /// Registra decodificador treinado (model registry)
+    DecoderRegister {
+        #[arg(long)] name: String,
+        #[arg(long, default_value = "wiener")] algorithm: String,
+        #[arg(long)] trained_on: String,
+        #[arg(long, default_value = "{}")] params: String,
+    },
+    /// Lista decodificadores registrados
+    DecoderList {
+        #[arg(long)] trained_on: Option<String>,
     },
     /// Registra uma escala clínica longitudinal (WISCI, ASIA, Fugl-Meyer…)
     Assess {
@@ -498,9 +511,12 @@ fn main() -> Result<()> {
             let version = service::add_annotation(&db, &session, at_seconds, &kind, &payload, supersedes.as_deref())?;
             println!("anotação registrada: sessão={session} t={at_seconds}s kind={kind} versão={version}");
         }
-        Cmd::Annotations { session } => {
+        Cmd::Annotations { session, as_of } => {
             let catalog = Catalog::open(&db)?;
-            let anns = catalog.list_annotations(&session)?;
+            let anns = match &as_of {
+                Some(ts) => catalog.list_annotations_as_of(&session, ts)?,
+                None => catalog.list_annotations(&session)?,
+            };
             if anns.is_empty() { println!("(nenhuma anotação)"); }
             for a in anns {
                 println!("v{} · t={}ns · {} · {} · supersedes={:?}",
@@ -557,6 +573,16 @@ fn main() -> Result<()> {
                 .map(|s| s.protocol.clone()).unwrap_or_else(|| "CLUSTER_REPLICA".into());
             let n = web::replicate_segments(&db, &session, &subject, &protocol, &peer_list)?;
             println!("replicate: {n} cópia(s) de segmento entregues (sessão {session})");
+        }
+        Cmd::DecoderRegister { name, algorithm, trained_on, params } => {
+            let d = service::register_decoder(&db, &name, &algorithm, &trained_on, &params)?;
+            println!("decodificador {} · {} ({}) treinado em {}", d.decoder_id, d.name, d.algorithm, d.trained_on_session);
+        }
+        Cmd::DecoderList { trained_on } => {
+            let catalog = Catalog::open(&db)?;
+            for d in catalog.list_decoders(trained_on.as_deref())? {
+                println!("{} · {} · {} · treinado em {} · {}", d.decoder_id, d.name, d.algorithm, d.trained_on_session, d.params_json);
+            }
         }
         Cmd::Assess { subject, scale, score } => {
             let catalog = Catalog::open(&db)?;

@@ -51,8 +51,11 @@ pub fn parse_edf(raw: &[u8]) -> io::Result<EdfData> {
     }
     let head = &raw[..256];
     let version = field(head, 0, 8, 0);
-    if !version.starts_with('0') {
-        return Err(invalid(format!("EDF: versão não suportada '{version}'")));
+    // BDF (BioSemi): byte 0xFF + "BIOSEMI", amostras de 24 bits little-endian.
+    let is_bdf = head[0] == 0xFF;
+    let bytes_per_sample = if is_bdf { 3 } else { 2 };
+    if !is_bdf && !version.starts_with('0') {
+        return Err(invalid(format!("EDF/BDF: versão não suportada '{version}'")));
     }
     let patient_id = field(head, 8, 80, 0);
     let recording_id = field(head, 88, 80, 0);
@@ -102,7 +105,7 @@ pub fn parse_edf(raw: &[u8]) -> io::Result<EdfData> {
     if spr == 0 || signal_channels.iter().any(|&i| samples_per_record[i] != spr) {
         return Err(invalid("EDF: taxa de amostragem não-uniforme entre canais (não suportado no MVP)"));
     }
-    let bytes_per_record: usize = samples_per_record.iter().sum::<usize>() * 2;
+    let bytes_per_record: usize = samples_per_record.iter().sum::<usize>() * bytes_per_sample;
     let avail_records = (raw.len() - header_bytes) / bytes_per_record.max(1);
     let n_records: usize = if n_records_raw == "-1" {
         avail_records
@@ -122,8 +125,8 @@ pub fn parse_edf(raw: &[u8]) -> io::Result<EdfData> {
         let mut pos = rec_start;
         for ch in 0..ns {
             let cnt = samples_per_record[ch];
-            let seg = &raw[pos..pos + cnt * 2];
-            pos += cnt * 2;
+            let seg = &raw[pos..pos + cnt * bytes_per_sample];
+            pos += cnt * bytes_per_sample;
             if is_annotation[ch] {
                 // TAL: textos terminados em \x00,\x14 separados por \x14\x00...
                 let text = String::from_utf8_lossy(seg);
@@ -141,8 +144,16 @@ pub fn parse_edf(raw: &[u8]) -> io::Result<EdfData> {
             }
             let out_idx = signal_channels.iter().position(|&i| i == ch).unwrap();
             let scale = (phys_max[ch] - phys_min[ch]) / (dig_max[ch] - dig_min[ch]);
-            for (j, pair) in seg.chunks_exact(2).enumerate() {
-                let dig = i16::from_le_bytes([pair[0], pair[1]]) as f64;
+            for (j, bytes) in seg.chunks_exact(bytes_per_sample).enumerate() {
+                let dig = if is_bdf {
+                    let mut v = (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16);
+                    if v & 0x800000 != 0 {
+                        v -= 0x1000000; // complemento de dois 24 bits
+                    }
+                    v as f64
+                } else {
+                    i16::from_le_bytes([bytes[0], bytes[1]]) as f64
+                };
                 let phys = (dig - dig_min[ch]) * scale + phys_min[ch];
                 data[out_idx * spr * n_records + rec * spr + j] =
                     phys.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
@@ -219,6 +230,74 @@ mod tests {
             out.extend_from_slice(&tal);
         }
         out
+    }
+
+    fn tiny_bdf() -> Vec<u8> {
+        let mut h = Vec::new();
+        let put = |s: &str, w: usize, buf: &mut Vec<u8>| {
+            let mut v = s.as_bytes().to_vec();
+            v.resize(w, b' ');
+            buf.extend_from_slice(&v[..w]);
+        };
+        h.push(0xFF);
+        h.extend_from_slice(b"BIOSEMI");
+        put("PATIENT", 80, &mut h);
+        put("START", 80, &mut h);
+        put("01.01.26 10.00.00", 20, &mut h);
+        put(&((256 + 256 * 3).to_string()), 8, &mut h);
+        put("", 40, &mut h);
+        put("2", 8, &mut h);
+        put("1", 8, &mut h);
+        put("3", 4, &mut h);
+        let fields: Vec<Vec<String>> = vec![
+            vec!["Cz".into(), "Pz".into(), "EDF Annotations".into()],
+            vec!["".into(); 3],
+            vec!["uV".into(); 3],
+            vec!["-8388608".into(); 3],
+            vec!["8388607".into(); 3],
+            vec!["-8388608".into(); 3],
+            vec!["8388607".into(); 3],
+            vec!["".into(); 3],
+            vec!["10".into(), "10".into(), "20".into()],
+            vec!["".into(); 3],
+        ];
+        let widths = [16usize, 80, 8, 8, 8, 8, 8, 80, 8, 32];
+        for (fi, vals) in fields.iter().enumerate() {
+            for v in vals {
+                put(v, widths[fi], &mut h);
+            }
+        }
+        assert_eq!(h.len(), 256 + 256 * 3);
+        let mut out = h;
+        let put24 = |out: &mut Vec<u8>, v: i32| {
+            let u = (v as u32) & 0xFFFFFF;
+            out.extend_from_slice(&[u as u8, (u >> 8) as u8, (u >> 16) as u8]);
+        };
+        for rec in 0..2i32 {
+            for v in 0..10 {
+                put24(&mut out, rec * 10 + v - 5); // Cz: -5..4, 5..14
+            }
+            for _ in 0..10 {
+                put24(&mut out, -1000); // Pz
+            }
+            let mut tal = Vec::new();
+            tal.extend_from_slice(format!("+{}.0\u{15}T1\u{14}\u{14}", rec).as_bytes());
+            tal.resize(60, 0);
+            out.extend_from_slice(&tal);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_tiny_bdf_24bit() {
+        let d = parse_edf(&tiny_bdf()).unwrap();
+        assert_eq!(d.channel_names, vec!["Cz", "Pz"]);
+        assert_eq!(d.sample_rate_hz, 10.0);
+        assert_eq!(&d.data[0..5], &[-5, -4, -3, -2, -1]);
+        assert_eq!(d.data[10], 5); // início do 2º registro no Cz
+        assert_eq!(d.data[20], -1000); // Pz (escala ~1: dig range ≈ phys range)
+        assert!((d.data[20] as i32 + 1000).abs() <= 1);
+        assert_eq!(d.annotations.len(), 2);
     }
 
     #[test]
