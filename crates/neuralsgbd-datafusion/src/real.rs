@@ -164,6 +164,13 @@ impl WindowsProvider {
         Self { db, schema, duration_s: 1.0, step_s: 1.0, max_clipping: 0.01 }
     }
 
+    fn new_with_params(db: PathBuf, duration_s: f64, step_s: f64) -> Self {
+        let mut p = Self::new(db);
+        p.duration_s = duration_s;
+        p.step_s = step_s;
+        p
+    }
+
     fn build(&self) -> DFResult<MemTable> {
         // Reusa o motor: janelas = serviço do binário principal não está
         // disponível aqui; replicamos via storage+dsp diretamente.
@@ -598,18 +605,99 @@ impl AggregateUDFImpl for BandpowerUdf {
 /// Executa SQL sobre o banco via DataFusion e retorna o resultado formatado
 /// como tabela texto (estilo `duckdb`/`psql`).
 pub fn build_context(db: &PathBuf) -> Result<SessionContext> {
+    build_context_params(db, 1.0, 1.0)
+}
+
+pub fn build_context_params(db: &PathBuf, win_duration_s: f64, win_step_s: f64) -> Result<SessionContext> {
     let ctx = SessionContext::new();
     for (name, table) in catalog_tables(db).context("materializar catálogo")? {
         ctx.register_table(name, Arc::new(table))?;
     }
     ctx.register_table("signal", Arc::new(SignalProvider::new(db.clone())))?;
-    ctx.register_table("signal_windows", Arc::new(WindowsProvider::new(db.clone())))?;
+    ctx.register_table(
+        "signal_windows",
+        Arc::new(WindowsProvider::new_with_params(db.clone(), win_duration_s, win_step_s)),
+    )?;
     ctx.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(BandpowerUdf::new()));
     Ok(ctx)
 }
 
+/// Traduz a forma literal `SIGNAL_WINDOWS('sess', duration=>'4s', step=>'1s')`
+/// (UDTF da proposta NeuroSQL) p/ a tabela `signal_windows` parametrizada.
+/// DataFusion 44 não tem UDTF estável; tradução na camada SQL (Fase 4b).
+/// Retorna (sql_reescrito, (duration_s, step_s)).
+pub fn translate_signal_windows(query: &str) -> (String, (f64, f64)) {
+    let upper = query.to_ascii_uppercase();
+    let Some(start) = upper.find("SIGNAL_WINDOWS(") else {
+        return (query.to_string(), (1.0, 1.0));
+    };
+    let args_start = start + "SIGNAL_WINDOWS(".len();
+    // fecha parêntese correspondente (respeitando aspas simples)
+    let bytes = query.as_bytes();
+    let (mut depth, mut in_q, mut end) = (0i32, false, None);
+    for i in args_start..bytes.len() {
+        match bytes[i] {
+            b'\'' => in_q = !in_q,
+            b'(' if !in_q => depth += 1,
+            b')' if !in_q => {
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return (query.to_string(), (1.0, 1.0));
+    };
+    let inside = &query[args_start..end];
+    let mut session: Option<String> = None;
+    let (mut dur, mut step) = (1.0f64, 1.0f64);
+    let parse_dur = |tok: &str| -> f64 {
+        let t = tok.trim().trim_matches('\'').trim();
+        if let Some(ms) = t.strip_suffix("ms") {
+            ms.parse::<f64>().map(|v| v / 1000.0).unwrap_or(1.0)
+        } else if let Some(s) = t.strip_suffix('s') {
+            s.parse::<f64>().unwrap_or(1.0)
+        } else {
+            t.parse::<f64>().unwrap_or(1.0)
+        }
+    };
+    for raw in inside.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower.starts_with("duration") {
+            if let Some(v) = tok.split("=>").nth(1).or_else(|| tok.split('=').nth(1)) {
+                dur = parse_dur(v);
+            }
+        } else if lower.starts_with("step") {
+            if let Some(v) = tok.split("=>").nth(1).or_else(|| tok.split('=').nth(1)) {
+                step = parse_dur(v);
+            }
+        } else if session.is_none() {
+            let name = tok.trim_matches('\'').trim();
+            if !name.is_empty() && !name.chars().all(|c| c.is_ascii_digit()) {
+                session = Some(name.replace('\'', "''"));
+            }
+        }
+    }
+    let replacement = match &session {
+        Some(s) => format!("(SELECT * FROM signal_windows WHERE session_id = '{s}')"),
+        None => "signal_windows".to_string(),
+    };
+    let rewritten = format!("{}{}{}", &query[..start], replacement, &query[end + 1..]);
+    (rewritten, (dur, step))
+}
+
 pub async fn run_sql(db: &PathBuf, query: &str) -> Result<String> {
-    let ctx = build_context(db)?;
+    let (rewritten, (win_dur, win_step)) = translate_signal_windows(query);
+    let ctx = build_context_params(db, win_dur, win_step)?;
+    let query = rewritten.as_str();
     let batches = ctx.sql(query).await.context("planejar SQL")?.collect().await.context("executar SQL")?;
     Ok(batches_to_string(&batches))
 }
@@ -618,11 +706,12 @@ pub async fn run_sql(db: &PathBuf, query: &str) -> Result<String> {
 
 pub struct NsdbFlightSql {
     ctx: SessionContext,
+    db: PathBuf,
 }
 
 impl NsdbFlightSql {
     pub fn new(db: &PathBuf) -> Result<Self> {
-        Ok(Self { ctx: build_context(db)? })
+        Ok(Self { ctx: build_context(db)?, db: db.clone() })
     }
 }
 
@@ -758,7 +847,10 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
     > {
         let query = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
-        let df = self.ctx.sql(&query).await
+        let (rewritten, (win_dur, win_step)) = translate_signal_windows(&query);
+        let ctx = build_context_params(&self.db, win_dur, win_step)
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let df = ctx.sql(&rewritten).await
             .map_err(|e| tonic::Status::internal(e.to_string()))?;
         let batches = df.collect().await
             .map_err(|e| tonic::Status::internal(e.to_string()))?;
@@ -891,6 +983,7 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
 
 pub struct NsdbPgWire {
     ctx: SessionContext,
+    db: PathBuf,
     query_parser: Arc<pgwire::api::stmt::NoopQueryParser>,
 }
 
@@ -989,7 +1082,10 @@ impl pgwire::api::query::SimpleQueryHandler for NsdbPgWire {
             if upper.starts_with("SHOW") {
                 return Ok(vec![Response::Execution(Tag::new("OK").with_rows(0))]);
             }
-            let df = self.ctx.sql(query).await
+            let (rewritten, (wd, ws)) = translate_signal_windows(query);
+            let ctx = build_context_params(&self.db, wd, ws)
+                .map_err(|e| pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), format!("{e:#}")))))?;
+            let df = ctx.sql(&rewritten).await
                 .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
             let resp = encode_df_pg(df).await?;
             Ok(vec![Response::Query(resp)])
@@ -1050,7 +1146,10 @@ impl pgwire::api::query::ExtendedQueryHandler for NsdbPgWire {
         let query = portal.statement.statement.as_str();
         let upper = query.trim_start().to_ascii_uppercase();
         if upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("VALUES") {
-            let df = self.ctx.sql(query).await
+            let (rewritten, (wd, ws)) = translate_signal_windows(query);
+            let ctx = build_context_params(&self.db, wd, ws)
+                .map_err(|e| pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), format!("{e:#}")))))?;
+            let df = ctx.sql(&rewritten).await
                 .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
             let df = df.with_param_values(portal_scalar_params(portal))
                 .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
@@ -1087,7 +1186,10 @@ impl pgwire::api::query::ExtendedQueryHandler for NsdbPgWire {
         if !(upper.starts_with("SELECT") || upper.starts_with("WITH")) {
             return Ok(DescribeResponse::new(param_types, Vec::new()));
         }
-        let df = self.ctx.sql(query).await
+        let (rewritten, (wd, ws)) = translate_signal_windows(query);
+        let ctx = build_context_params(&self.db, wd, ws)
+            .map_err(|e| pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".to_owned(), "XX000".to_owned(), format!("{e:#}")))))?;
+        let df = ctx.sql(&rewritten).await
             .map_err(|e| pgwire::error::PgWireError::ApiError(Box::new(e)))?;
         let fields = df.schema().fields().iter().enumerate()
             .map(|(i, f)| Ok(FieldInfo::new(f.name().into(), None, None, pg_type_of(f.data_type())?, fmt.format_for(i))))
@@ -1102,6 +1204,7 @@ pub async fn serve_pgwire(db: &PathBuf, addr: &str) -> Result<()> {
     use pgwire::api::{MakeHandler, StatelessMakeHandler};
     use pgwire::tokio::process_socket;
     let handler = Arc::new(NsdbPgWire {
+        db: db.clone(),
         ctx: build_context(db)?,
         query_parser: Arc::new(pgwire::api::stmt::NoopQueryParser::new()),
     });

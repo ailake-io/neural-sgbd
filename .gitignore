@@ -12,3 +12,5 @@ datasets/eegmmidb-S001/*.edf
 .DS_Store
 
 python/target/
+
+__pycache__/

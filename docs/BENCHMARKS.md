@@ -39,8 +39,21 @@ neste ambiente.
 | PostgreSQL 18 (container efêmero) | COPY **0.99s** | SELECT RMS 1 canal (seq scan) **0.14s** | setup do container excluído |
 
 Trabalhos diferem (nsdb faz FFT+bands por janela; DuckDB/PG só RMS agregado) —
-leitura: mesma ordem de grandeza, sem ranking. TimescaleDB não foi executado
-(imagem não presente localmente; não baixada neste ambiente).
+leitura: mesma ordem de grandeza, sem ranking.
+
+TimescaleDB (hypertable por `sample_idx`, `scripts/bench_timescale.py`, imagem
+`timescale/timescaledb:latest-pg16`): COPY **4.04s** (overhead de hypertable vs
+0.99s do PG puro), SELECT RMS 1 canal **0.17s**, RMS 61.35µV confere com o PG.
+
+## Micro-benchmarks (Criterion, `cargo bench --bench engine`)
+
+| Bench | Tempo | Nota |
+|---|---|---|
+| `channel_stats` 4000 amostras | ~460–500 µs | FFT do esboço domina; somas AVX2 não mudam o total |
+| `delta_encode` 1M amostras | **0.32 ms** (AVX2) | era 2.34 ms escalar → **7.3×** |
+| `delta_decode` 1M | ~2.0 ms | prefix-sum escalar (SIMD futuro) |
+| `bandpower` FFT 8192 | ~0.9 ms | |
+| WAL append 64ch×256 s/ fsync | ~0.16–0.19 ms/frame | ~200 MB/s single-thread |
 
 ## Importação EDF real
 

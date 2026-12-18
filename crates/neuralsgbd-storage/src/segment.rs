@@ -31,13 +31,45 @@ fn io_invalid(msg: impl Into<String>) -> io::Error {
 /// Codificação preditiva Delta com aritmética wrapping (exata para qualquer
 /// sequência i16: `decode(encode(x)) == x` módulo 2^16, que é a identidade em i16).
 pub fn delta_encode(samples: &[i16]) -> Vec<i16> {
-    let mut out = Vec::with_capacity(samples.len());
+    let mut out = vec![0i16; samples.len()];
+    if samples.is_empty() {
+        return out;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: detectado em runtime; loads/stores unaligned dentro dos slices.
+        unsafe { delta_encode_avx2(samples, &mut out) };
+        return out;
+    }
     let mut prev: i16 = 0;
-    for &x in samples {
-        out.push(x.wrapping_sub(prev));
+    for (i, &x) in samples.iter().enumerate() {
+        out[i] = x.wrapping_sub(prev);
         prev = x;
     }
     out
+}
+
+/// Delta vetorizado: `out[i] = x[i] - x[i-1]` é um sub epi16 de loads deslocados
+/// de 1 elemento — paraleliza perfeitamente (sem dependência entre lanes).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn delta_encode_avx2(samples: &[i16], out: &mut [i16]) {
+    use std::arch::x86_64::*;
+    out[0] = samples[0];
+    let n = samples.len();
+    let mut i = 1usize;
+    // __m256i = 16×i16 por registrador
+    while i + 16 <= n {
+        let cur = _mm256_loadu_si256(samples.as_ptr().add(i) as *const __m256i);
+        let prev = _mm256_loadu_si256(samples.as_ptr().add(i - 1) as *const __m256i);
+        let d = _mm256_sub_epi16(cur, prev);
+        _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, d);
+        i += 16;
+    }
+    while i < n {
+        out[i] = samples[i].wrapping_sub(samples[i - 1]);
+        i += 1;
+    }
 }
 
 pub fn delta_decode(deltas: &[i16]) -> Vec<i16> {
@@ -475,6 +507,15 @@ mod tests {
     fn delta_roundtrip_extremos() {
         let v = vec![i16::MIN, i16::MAX, 0, -1, 32767, -32768];
         assert_eq!(delta_decode(&delta_encode(&v)), v);
+    }
+
+    #[test]
+    fn delta_fronteiras_avx2() {
+        // Fronteiras do bloco vetorizado (16×i16): regressão OOB histórica.
+        for n in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 255, 256, 257, 1000] {
+            let v: Vec<i16> = (0..n).map(|i| ((i as i32 * 37) % 2000 - 1000) as i16).collect();
+            assert_eq!(delta_decode(&delta_encode(&v)), v, "n={n}");
+        }
     }
 
     #[test]

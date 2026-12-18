@@ -951,6 +951,47 @@ pub fn register_decoder(
 }
 
 #[derive(Debug, Serialize)]
+pub struct SimilarWindow {
+    pub segment_file: String,
+    pub segment_seq: u64,
+    pub window_index: usize,
+    pub start_sample: usize,
+    pub distance: f32,
+}
+
+/// Busca HNSW das janelas espectralmente mais similares à janela de referência
+/// (cross-window na sessão; estende p/ cross-subject indexando várias sessões).
+pub fn similar_windows(
+    db: &Path,
+    session_id: &str,
+    segment_seq: u64,
+    window_index: usize,
+    k: usize,
+) -> Result<Vec<SimilarWindow>> {
+    let result = query_windows(db, session_id, 1.0, 1.0, 0.01)?;
+    let windows = &result.windows;
+    let ref_pos = windows.iter().position(|w| w.segment_seq == segment_seq && w.window_index == window_index)
+        .with_context(|| format!("janela seg#{segment_seq} idx {window_index} não encontrada em {session_id}"))?;
+    let embeddings: Vec<[f32; 5]> = windows.iter()
+        .map(|w| neuralsgbd_storage::bandpower_embedding(&w.bandpower_mean)).collect();
+    let index = neuralsgbd_storage::WindowIndex::build(&embeddings);
+    let hits = index.search(&embeddings[ref_pos], k + 1);
+    Ok(hits.into_iter()
+        .filter(|(id, _)| *id != ref_pos)
+        .take(k)
+        .map(|(id, dist)| {
+            let w = &windows[id];
+            SimilarWindow {
+                segment_file: w.segment_file.clone(),
+                segment_seq: w.segment_seq,
+                window_index: w.window_index,
+                start_sample: w.start_sample,
+                distance: dist,
+            }
+        }).collect())
+}
+
+#[derive(Debug, Serialize)]
 pub struct TailFrame {
     pub seq: u64,
     pub device_ts_ns: i64,

@@ -13,19 +13,9 @@ pub const BANDS_HZ: [(f64, f64); 5] =
 
 const CLIPPING_THRESHOLD: i32 = 32760;
 
-/// Estatísticas completas (zone map) de um canal.
-pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
-    if samples.is_empty() || sample_rate_hz <= 0.0 {
-        return ChannelStats::default();
-    }
-    let n = samples.len() as f64;
-    // Uma passada só: soma, soma de quadrados, min/max, clipping.
-    // Somas parciais em 4 acumuladores (determinístico): quebram a cadeia de
-    // dependência do FP e habilitam auto-vetorização melhor que soma serial.
+fn sums_scalar(samples: &[i16]) -> (f64, f64) {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut q0, mut q1, mut q2, mut q3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    let (mut min, mut max) = (i32::MAX, i32::MIN);
-    let mut clipped = 0usize;
     let mut chunks = samples.chunks_exact(4);
     for c in &mut chunks {
         let (a, b, cc, d) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64);
@@ -33,22 +23,77 @@ pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
         s1 += b; q1 += b * b;
         s2 += cc; q2 += cc * cc;
         s3 += d; q3 += d * d;
-        for &x in c {
-            let v = x as i32;
-            if v < min { min = v; }
-            if v > max { max = v; }
-            if v.abs() >= CLIPPING_THRESHOLD { clipped += 1; }
-        }
     }
     for &x in chunks.remainder() {
+        let v = x as f64;
+        s0 += v; q0 += v * v;
+    }
+    (s0 + s1 + s2 + s3, q0 + q1 + q2 + q3)
+}
+
+/// Σx/Σx² vetorizados: 8×i16 → 2×(4×f64), dois acumuladores __m256d.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sums_avx2(samples: &[i16]) -> (f64, f64) {
+    use std::arch::x86_64::*;
+    let mut acc_s = _mm256_setzero_pd();
+    let mut acc_q = _mm256_setzero_pd();
+    let n = samples.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm_loadu_si128(samples.as_ptr().add(i) as *const __m128i);
+        let lo = _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(v));
+        let hi128 = _mm_loadu_si128(samples.as_ptr().add(i + 4) as *const __m128i);
+        let hi = _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(hi128));
+        acc_s = _mm256_add_pd(acc_s, lo);
+        acc_s = _mm256_add_pd(acc_s, hi);
+        acc_q = _mm256_fmadd_pd(lo, lo, acc_q);
+        acc_q = _mm256_fmadd_pd(hi, hi, acc_q);
+        i += 8;
+    }
+    let hsum = |x: __m256d| -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(x);
+        let lo = _mm256_castpd256_pd128(x);
+        let s = _mm_add_pd(lo, hi);
+        let s2 = _mm_add_sd(s, _mm_shuffle_pd::<1>(s, s));
+        _mm_cvtsd_f64(s2)
+    };
+    let (mut sum, mut sumsq) = (hsum(acc_s), hsum(acc_q));
+    while i < n {
+        let v = samples[i] as f64;
+        sum += v;
+        sumsq += v * v;
+        i += 1;
+    }
+    (sum, sumsq)
+}
+
+/// Estatísticas completas (zone map) de um canal.
+pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
+    if samples.is_empty() || sample_rate_hz <= 0.0 {
+        return ChannelStats::default();
+    }
+    let n = samples.len() as f64;
+    // Somas (Σx, Σx²): AVX2 quando disponível (i16→f64 vetorizado, 2 lanes),
+    // senão 4 acumuladores escalares parciais (determinístico).
+    #[cfg(target_arch = "x86_64")]
+    let (sum, sumsq) = if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: detectado em runtime.
+        unsafe { sums_avx2(samples) }
+    } else {
+        sums_scalar(samples)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (sum, sumsq) = sums_scalar(samples);
+    // min/max/clipping: passada inteira simples sobre o bloco.
+    let (mut min, mut max) = (i32::MAX, i32::MIN);
+    let mut clipped = 0usize;
+    for &x in samples {
         let v = x as i32;
-        let vf = v as f64;
-        s0 += vf; q0 += vf * vf;
         if v < min { min = v; }
         if v > max { max = v; }
         if v.abs() >= CLIPPING_THRESHOLD { clipped += 1; }
     }
-    let (sum, sumsq) = (s0 + s1 + s2 + s3, q0 + q1 + q2 + q3);
     let mean = sum / n;
     let rms = (sumsq / n - mean * mean).max(0.0).sqrt();
     // flatline: sem variação alguma (sinal morto / cabo desconectado)

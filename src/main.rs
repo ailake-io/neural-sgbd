@@ -187,6 +187,13 @@ enum Cmd {
     DecoderList {
         #[arg(long)] trained_on: Option<String>,
     },
+    /// Busca HNSW de janelas espectralmente similares à de referência
+    Similar {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 0)] segment_seq: u64,
+        #[arg(long, default_value_t = 0)] window_index: usize,
+        #[arg(long, default_value_t = 5)] k: usize,
+    },
     /// Registra uma escala clínica longitudinal (WISCI, ASIA, Fugl-Meyer…)
     Assess {
         #[arg(long)] subject: String,
@@ -582,6 +589,16 @@ fn main() -> Result<()> {
             let catalog = Catalog::open(&db)?;
             for d in catalog.list_decoders(trained_on.as_deref())? {
                 println!("{} · {} · {} · treinado em {} · {}", d.decoder_id, d.name, d.algorithm, d.trained_on_session, d.params_json);
+            }
+        }
+        Cmd::Similar { session, segment_seq, window_index, k } => {
+            let hits = service::similar_windows(&db, &session, segment_seq, window_index, k)?;
+            if hits.is_empty() {
+                println!("(nenhuma janela similar além da referência)");
+            }
+            for h in hits {
+                println!("seg#{} janela {} · amostra {} · distância {:.4} · {}",
+                    h.segment_seq, h.window_index, h.start_sample, h.distance, h.segment_file);
             }
         }
         Cmd::Assess { subject, scale, score } => {
