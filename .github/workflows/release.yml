@@ -24,7 +24,7 @@ jobs:
             label: linux-x86_64
             target: x86_64-unknown-linux-gnu
             artifact: nsdb-linux-x86_64
-          - os: macos-14
+          - os: macos-15
             label: macos-arm64
             target: aarch64-apple-darwin
             artifact: nsdb-macos-arm64
