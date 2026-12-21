@@ -542,6 +542,227 @@ impl Accumulator for BandpowerAccumulator {
     }
 }
 
+/// Agregado `car_mean(v)`: média por grupo — base do RE_REFERENCE em SQL:
+/// `v - car_mean(v) OVER (PARTITION BY session_id, segment_file, sample_idx)`.
+#[derive(Debug)]
+struct CarMeanAccumulator {
+    sum: f64,
+    count: u64,
+}
+
+impl Accumulator for CarMeanAccumulator {
+    fn update_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> Result<(), datafusion::error::DataFusionError> {
+        if let Some(a) = values[0].as_any().downcast_ref::<Int32Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.sum += a.value(i) as f64;
+                    self.count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue, datafusion::error::DataFusionError> {
+        if self.count == 0 {
+            Ok(ScalarValue::Float64(None))
+        } else {
+            Ok(ScalarValue::Float64(Some(self.sum / self.count as f64)))
+        }
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>, datafusion::error::DataFusionError> {
+        Ok(vec![
+            ScalarValue::Float64(Some(self.sum)),
+            ScalarValue::Int64(Some(self.count as i64)),
+        ])
+    }
+    fn merge_batch(&mut self, states: &[datafusion::arrow::array::ArrayRef]) -> Result<(), datafusion::error::DataFusionError> {
+        if let Some(a) = states[0].as_any().downcast_ref::<Float64Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.sum += a.value(i);
+                }
+            }
+        }
+        if let Some(a) = states[1].as_any().downcast_ref::<Int64Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.count += a.value(i) as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct CarMeanGroups {
+    sums: Vec<f64>,
+    counts: Vec<u64>,
+}
+
+impl CarMeanGroups {
+    fn ensure(&mut self, n: usize) {
+        if self.sums.len() < n {
+            self.sums.resize(n, 0.0);
+            self.counts.resize(n, 0);
+        }
+    }
+}
+
+impl datafusion_expr_common::groups_accumulator::GroupsAccumulator for CarMeanGroups {
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + (self.sums.capacity() * 8 + self.counts.capacity() * 8)
+    }
+
+    fn update_batch(
+        &mut self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+        total_num_groups: usize,
+    ) -> datafusion::error::Result<()> {
+        self.ensure(total_num_groups);
+        if let Some(a) = values[0].as_any().downcast_ref::<Int32Array>() {
+            for (i, &g) in group_indices.iter().enumerate() {
+                if opt_filter.is_some_and(|f| !f.value(i)) || a.is_null(i) {
+                    continue;
+                }
+                self.sums[g] += a.value(i) as f64;
+                self.counts[g] += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(
+        &mut self,
+        emit_to: datafusion_expr_common::groups_accumulator::EmitTo,
+    ) -> datafusion::error::Result<datafusion::arrow::array::ArrayRef> {
+        use datafusion_expr_common::groups_accumulator::EmitTo;
+        let n = match emit_to {
+            EmitTo::All => self.sums.len(),
+            EmitTo::First(n) => n.min(self.sums.len()),
+        };
+        let out_sums: Vec<f64> = self.sums.drain(..n).collect();
+        let out_counts: Vec<u64> = self.counts.drain(..n).collect();
+        let arr: Float64Array = out_sums.iter().zip(out_counts.iter())
+            .map(|(&s, &c)| if c == 0 { None } else { Some(s / c as f64) })
+            .collect();
+        Ok(Arc::new(arr))
+    }
+
+    fn state(
+        &mut self,
+        emit_to: datafusion_expr_common::groups_accumulator::EmitTo,
+    ) -> datafusion::error::Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        use datafusion_expr_common::groups_accumulator::EmitTo;
+        let n = match emit_to {
+            EmitTo::All => self.sums.len(),
+            EmitTo::First(n) => n.min(self.sums.len()),
+        };
+        let sums: Vec<f64> = self.sums.drain(..n).collect();
+        let counts: Vec<u64> = self.counts.drain(..n).collect();
+        Ok(vec![
+            Arc::new(Float64Array::from(sums)),
+            Arc::new(datafusion::arrow::array::Int64Array::from(
+                counts.iter().map(|&c| c as i64).collect::<Vec<_>>())),
+        ])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+        total_num_groups: usize,
+    ) -> datafusion::error::Result<()> {
+        self.ensure(total_num_groups);
+        if let Some(sums) = values[0].as_any().downcast_ref::<Float64Array>() {
+            if let Some(counts) = values[1].as_any().downcast_ref::<datafusion::arrow::array::Int64Array>() {
+                for (i, &g) in group_indices.iter().enumerate() {
+                    if opt_filter.is_some_and(|f| !f.value(i)) {
+                        continue;
+                    }
+                    if !sums.is_null(i) {
+                        self.sums[g] += sums.value(i);
+                    }
+                    if !counts.is_null(i) {
+                        self.counts[g] += counts.value(i) as u64;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for CarMeanGroups {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarMeanGroups").field("groups", &self.sums.len()).finish()
+    }
+}
+
+#[derive(Debug)]
+struct CarMeanUdf {
+    signature: Signature,
+}
+
+impl CarMeanUdf {
+    fn new() -> Self {
+        Self { signature: Signature::exact(vec![DataType::Int32], Volatility::Immutable) }
+    }
+}
+
+impl fmt::Display for CarMeanUdf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl AggregateUDFImpl for CarMeanUdf {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn name(&self) -> &str {
+        "car_mean"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Float64)
+    }
+    fn accumulator(
+        &self,
+        _args: datafusion_functions_aggregate_common::accumulator::AccumulatorArgs,
+    ) -> datafusion::error::Result<Box<dyn Accumulator>> {
+        Ok(Box::new(CarMeanAccumulator { sum: 0.0, count: 0 }))
+    }
+    fn state_fields(
+        &self,
+        args: datafusion_functions_aggregate_common::accumulator::StateFieldsArgs,
+    ) -> datafusion::error::Result<Vec<Field>> {
+        Ok(vec![
+            Field::new(format!("{}_sum", args.name), DataType::Float64, true),
+            Field::new(format!("{}_count", args.name), DataType::Int64, true),
+        ])
+    }
+    fn groups_accumulator_supported(
+        &self,
+        _args: datafusion_functions_aggregate_common::accumulator::AccumulatorArgs,
+    ) -> bool {
+        true
+    }
+    fn create_groups_accumulator(
+        &self,
+        _args: datafusion_functions_aggregate_common::accumulator::AccumulatorArgs,
+    ) -> datafusion::error::Result<Box<dyn datafusion_expr_common::groups_accumulator::GroupsAccumulator>> {
+        Ok(Box::new(CarMeanGroups { sums: Vec::new(), counts: Vec::new() }))
+    }
+}
+
 #[derive(Debug)]
 struct BandpowerUdf {
     signature: Signature,
@@ -619,6 +840,7 @@ pub fn build_context_params(db: &PathBuf, win_duration_s: f64, win_step_s: f64) 
         Arc::new(WindowsProvider::new_with_params(db.clone(), win_duration_s, win_step_s)),
     )?;
     ctx.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(BandpowerUdf::new()));
+    ctx.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(CarMeanUdf::new()));
     Ok(ctx)
 }
 

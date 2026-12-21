@@ -31,8 +31,8 @@
 - [x] Apache DataFusion (feature `datafusion`, crate `neuralsgbd-datafusion`): tabelas do catálogo
       (JOIN longitudinal em SQL), provedor `signal` (scan de segmentos) e `signal_windows`
       (DSP pushdown com pruning+bandpower). Binário com a feature: ~73 MB (padrão segue 4.5 MB)
-- [x] UDAF `bandpower(value,rate,lo,hi)` registrada no DataFusion (testada em SQL);
-      CAR via window `avg(...) OVER (PARTITION BY session, sample_idx)` documentado
+- [x] UDAFs `bandpower` e `car_mean` (GroupsAccumulator p/ window) no DataFusion —
+      RE_REFERENCE = `v - car_mean(v) OVER (PARTITION BY session,segment,sample)`, provado (média CAR = 0)
 - [x] Apache Arrow Flight SQL: servidor `nsdb flight` + cliente de teste (`examples/flight_client.rs`, 2 linhas ✔)
 - [x] pgwire: servidor `nsdb pgwire` somente-leitura com simple **e extended** query protocol (provado com `psql \bind` + parâmetros tipados); metadados Flight SQL idem. Pendente: `PREPARE` via simple query (stateless) e prepared statements Flight
 - [~] Consulta-alvo da proposta: equivalente executável via SQL (`signal_windows`+JOINs+UDAF);

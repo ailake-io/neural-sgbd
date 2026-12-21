@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use neuralsgbd_catalog::{Catalog, SegmentRow, SessionRow};
 use neuralsgbd_core::{default_channel_names, ChannelStats, ClockSync, Frame, SignalChunk};
 use neuralsgbd_dsp::{channel_stats, signal_window_starts, synthetic_channel};
-use neuralsgbd_storage::{read_wal, recover_wal, write_segment, RingBuffer, SegmentReader, WalWriter};
+use neuralsgbd_storage::{read_wal, recover_wal, write_segment, RingBuffer, SegmentReader};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,10 @@ pub struct IngestOpts {
     pub sync_wal: bool,
     /// Group-commit: fsync a cada N frames (ADR-0008). 1 = fsync/frame.
     pub wal_sync_every_frames: usize,
+    /// Shards intra-sessão por canais (1 = sem sharding).
+    pub shard_count: usize,
+    /// WAL via io_uring quando disponível (feature `io-uring`).
+    pub io_uring: bool,
     pub amplitude: f64,
 }
 
@@ -64,6 +68,8 @@ impl Default for IngestOpts {
             seed: 42,
             sync_wal: true,
             wal_sync_every_frames: 1,
+            shard_count: 1,
+            io_uring: false,
             amplitude: 8000.0,
         }
     }
@@ -126,7 +132,7 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
 
     let wal_path = wal_dir(db).join(format!("{}.wal", opts.session_id));
     let sync_every = if opts.sync_wal { opts.wal_sync_every_frames.max(1) } else { 0 };
-    let mut wal = WalWriter::open_group_commit(&wal_path, sync_every).context("abrir WAL")?;
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, sync_every, opts.io_uring).context("abrir WAL")?;
     let ring_capacity = ((opts.sample_rate_hz * 60) / opts.frame_samples.max(1)).max(64);
     let ring = RingBuffer::new(ring_capacity);
     let mut clock_pairs: Vec<(i64, i64)> = Vec::new();
@@ -150,7 +156,7 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
         start += ns;
     }
     wal.sync().context("WAL sync")?;
-    let wal_bytes = wal.bytes_written;
+    let wal_bytes = wal.bytes_written();
     drop(wal);
 
     let clock = ClockSync::estimate(&clock_pairs)
@@ -160,40 +166,57 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
     let mut reports = Vec::new();
     let mut seg_seq = 0u64;
     let mut off = 0usize;
+    let shard_count = opts.shard_count.max(1).min(opts.channels.max(1));
     while off < total {
         let len = flush_samples.min(total - off);
-        let mut data = Vec::with_capacity(opts.channels * len);
-        for c in 0..opts.channels {
-            data.extend_from_slice(&channels_data[c][off..off + len]);
-        }
         let dt = 1e9 / opts.sample_rate_hz as f64;
-        let chunk = SignalChunk {
-            session_id: opts.session_id.clone(),
-            channel_names: names.clone(),
-            missing_channels: Vec::new(),
-            sample_rate_hz: opts.sample_rate_hz as f64,
-            start_device_ts_ns: (off as f64 * dt) as i64,
-            start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
-            end_device_ts_ns: ((off + len) as f64 * dt) as i64,
-            data,
-        };
-        let file_name = format!("{}_{:06}_{}.nsg", opts.session_id, seg_seq, chunk.start_device_ts_ns);
-        let rel = format!("segments/{file_name}");
-        let info = write_segment(seg_dir(db).join(&file_name), seg_seq, &chunk, clock)
-            .with_context(|| format!("escrever segmento {file_name}"))?;
-        catalog.record_segment(
-            &format!("seg-{}-{seg_seq}", opts.session_id), &opts.session_id, &rel, seg_seq,
-            chunk.start_device_ts_ns, chunk.end_device_ts_ns, opts.channels, len,
-            info.bytes_raw, info.bytes_compressed, &serde_json::to_string(&info.header)?,
-        )?;
-        reports.push(SegmentReport {
-            seq: seg_seq,
-            file_name,
-            samples_per_channel: len,
-            bytes_raw: info.bytes_raw,
-            bytes_compressed: info.bytes_compressed,
-            compression_ratio: info.compression_ratio(),
-        });
+        // Fatia os canais em `shard_count` grupos contíguos (sharding intra-sessão):
+        // cada shard vira seu próprio segmento com o mesmo seq temporal.
+        let per_shard = (opts.channels + shard_count - 1) / shard_count;
+        for shard in 0..shard_count {
+            let c_start = shard * per_shard;
+            if c_start >= opts.channels {
+                break;
+            }
+            let c_end = ((shard + 1) * per_shard).min(opts.channels);
+            let mut data = Vec::with_capacity((c_end - c_start) * len);
+            for c in c_start..c_end {
+                data.extend_from_slice(&channels_data[c][off..off + len]);
+            }
+            let chunk = SignalChunk {
+                session_id: opts.session_id.clone(),
+                channel_names: names[c_start..c_end].to_vec(),
+                missing_channels: Vec::new(),
+                shard_index: shard as u32,
+                shard_count: shard_count as u32,
+                sample_rate_hz: opts.sample_rate_hz as f64,
+                start_device_ts_ns: (off as f64 * dt) as i64,
+                start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
+                end_device_ts_ns: ((off + len) as f64 * dt) as i64,
+                data,
+            };
+            let file_name = if shard_count > 1 {
+                format!("{}_{:06}_shard{}_{}.nsg", opts.session_id, seg_seq, shard, chunk.start_device_ts_ns)
+            } else {
+                format!("{}_{:06}_{}.nsg", opts.session_id, seg_seq, chunk.start_device_ts_ns)
+            };
+            let rel = format!("segments/{file_name}");
+            let info = write_segment(seg_dir(db).join(&file_name), seg_seq, &chunk, clock)
+                .with_context(|| format!("escrever segmento {file_name}"))?;
+            catalog.record_segment(
+                &format!("seg-{}-{seg_seq}-shard{shard}", opts.session_id), &opts.session_id, &rel, seg_seq,
+                chunk.start_device_ts_ns, chunk.end_device_ts_ns, c_end - c_start, len,
+                info.bytes_raw, info.bytes_compressed, &serde_json::to_string(&info.header)?,
+            )?;
+            reports.push(SegmentReport {
+                seq: seg_seq,
+                file_name,
+                samples_per_channel: len,
+                bytes_raw: info.bytes_raw,
+                bytes_compressed: info.bytes_compressed,
+                compression_ratio: info.compression_ratio(),
+            });
+        }
         seg_seq += 1;
         off += len;
     }
@@ -272,7 +295,7 @@ pub fn import_edf(
     let chan = |c: usize| -> &[i16] { &edf.data[c * total..(c + 1) * total] };
     let frame_samples = ((rate * edf.record_duration_s) as usize).clamp(1, u16::MAX as usize);
     let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
-    let mut wal = WalWriter::open_group_commit(&wal_path, 16).context("abrir WAL")?;
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, 16, false).context("abrir WAL")?;
     let mut seq = 0u64;
     let mut start = 0usize;
     while start < total {
@@ -306,6 +329,8 @@ pub fn import_edf(
             session_id: session_id.to_string(),
             channel_names: edf.channel_names.clone(),
             missing_channels: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
             sample_rate_hz: rate,
             start_device_ts_ns: (off as f64 * dt) as i64,
             start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
@@ -396,6 +421,7 @@ pub fn record_from_source(
     source: &mut dyn neuralsgbd_connectors::NeuroSource,
     flush_seconds: usize,
     max_seconds: f64,
+    use_io_uring: bool,
 ) -> Result<RecordReport> {
     let t0 = std::time::Instant::now();
     std::fs::create_dir_all(wal_dir(db))?;
@@ -423,7 +449,7 @@ pub fn record_from_source(
     }, &serde_json::to_string(&clock_hint)?)?;
 
     let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
-    let mut wal = WalWriter::open_group_commit(&wal_path, 16).context("abrir WAL")?;
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, 16, use_io_uring).context("abrir WAL")?;
     let ring = RingBuffer::new(4096);
     let flush_samples = ((rate * flush_seconds as f64) as usize).max(1);
 
@@ -450,6 +476,8 @@ pub fn record_from_source(
                     session_id: session_id.to_string(),
                     channel_names: names.clone(),
             missing_channels: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
                     sample_rate_hz: rate,
                     start_device_ts_ns: start_dev,
                     start_ingest_ts_ns: seg_start_ingest.unwrap_or(anchor_ingest),
@@ -509,7 +537,7 @@ pub fn record_from_source(
     }
     flush_segment!();
     wal.sync()?;
-    let wal_bytes = wal.bytes_written;
+    let wal_bytes = wal.bytes_written();
 
     Ok(RecordReport {
         session_id: session_id.to_string(),
@@ -624,6 +652,128 @@ pub fn merge_cluster_windows(local: QueryWindowsResult, peer_results: &[QueryWin
     windows.sort_by_key(|w| w.start_device_ts_ns);
     explain.segments = seen_files.len();
     QueryWindowsResult { windows, explain, ..local }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ZarrImportReport {
+    pub session_id: String,
+    pub subject_id: String,
+    pub source_path: String,
+    pub channels: usize,
+    pub sample_rate_hz: f64,
+    pub samples_per_channel: usize,
+    pub frames: u64,
+    pub segments: Vec<SegmentReport>,
+    pub elapsed_ms: u128,
+}
+
+/// Importa array Zarr v2 `[canais × amostras]` pelo caminho durável padrão.
+pub fn import_zarr(
+    db: &Path,
+    path: &Path,
+    session_id: &str,
+    subject_id: &str,
+    protocol: &str,
+    sample_rate_hz: f64,
+    flush_seconds: usize,
+) -> Result<ZarrImportReport> {
+    let t0 = std::time::Instant::now();
+    let z = neuralsgbd_storage::read_zarr(path)
+        .with_context(|| format!("ler Zarr {}", path.display()))?;
+    let names = default_channel_names(z.n_channels);
+    let channels_data: Vec<Vec<i16>> = (0..z.n_channels)
+        .map(|c| z.data[c * z.n_samples..(c + 1) * z.n_samples]
+            .iter().map(|&v| v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16).collect())
+        .collect();
+    std::fs::create_dir_all(wal_dir(db))?;
+    std::fs::create_dir_all(seg_dir(db))?;
+    let catalog = Catalog::open(db).context("abrir catálogo")?;
+    let rig_id = format!("zarr-{}ch", z.n_channels);
+    catalog.upsert_subject(subject_id, subject_id, protocol)?;
+    catalog.upsert_rig(&rig_id, &format!("Zarr {}ch", z.n_channels), "{}")?;
+    for name in &names {
+        catalog.add_electrode(&rig_id, name, 0.0, 0.0, 0.0, "zarr")?;
+    }
+    let clock = ClockSync::new(0, 5_000_000);
+    catalog.create_session(&SessionRow {
+        session_id: session_id.to_string(),
+        subject_id: subject_id.to_string(),
+        rig_id,
+        protocol: protocol.to_string(),
+        started_at: String::new(),
+        sample_rate_hz,
+    }, &serde_json::to_string(&clock)?)?;
+
+    let frame_samples = 256usize;
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(
+        &wal_dir(db).join(format!("{session_id}.wal")), 16, false).context("abrir WAL")?;
+    let mut seq = 0u64;
+    let mut start = 0usize;
+    while start < z.n_samples {
+        let ns = frame_samples.min(z.n_samples - start);
+        let mut data = Vec::with_capacity(z.n_channels * ns);
+        for c in 0..z.n_channels {
+            data.extend_from_slice(&channels_data[c][start..start + ns]);
+        }
+        let device_ts = (start as f64 * 1e9 / sample_rate_hz) as i64;
+        let frame = Frame::new(seq, device_ts, clock.device_to_ingest(device_ts),
+            z.n_channels as u16, ns as u16, data).context("frame Zarr")?;
+        wal.append(&frame)?;
+        seq += 1;
+        start += ns;
+    }
+    wal.sync()?;
+    drop(wal);
+
+    let flush_samples = ((sample_rate_hz * flush_seconds as f64) as usize).max(1);
+    let mut reports = Vec::new();
+    let mut seg_seq = 0u64;
+    let mut off = 0usize;
+    while off < z.n_samples {
+        let len = flush_samples.min(z.n_samples - off);
+        let mut data = Vec::with_capacity(z.n_channels * len);
+        for c in 0..z.n_channels {
+            data.extend_from_slice(&channels_data[c][off..off + len]);
+        }
+        let dt = 1e9 / sample_rate_hz;
+        let chunk = SignalChunk {
+            session_id: session_id.to_string(),
+            channel_names: names.clone(),
+            missing_channels: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
+            sample_rate_hz,
+            start_device_ts_ns: (off as f64 * dt) as i64,
+            start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
+            end_device_ts_ns: ((off + len) as f64 * dt) as i64,
+            data,
+        };
+        let file_name = format!("{}_{:06}_{}.nsg", session_id, seg_seq, chunk.start_device_ts_ns);
+        let info = write_segment(seg_dir(db).join(&file_name), seg_seq, &chunk, clock)?;
+        catalog.record_segment(
+            &format!("seg-{session_id}-{seg_seq}"), session_id, &format!("segments/{file_name}"), seg_seq,
+            chunk.start_device_ts_ns, chunk.end_device_ts_ns, z.n_channels, len,
+            info.bytes_raw, info.bytes_compressed, &serde_json::to_string(&info.header)?,
+        )?;
+        reports.push(SegmentReport {
+            seq: seg_seq, file_name, samples_per_channel: len,
+            bytes_raw: info.bytes_raw, bytes_compressed: info.bytes_compressed,
+            compression_ratio: info.compression_ratio(),
+        });
+        seg_seq += 1;
+        off += len;
+    }
+    Ok(ZarrImportReport {
+        session_id: session_id.to_string(),
+        subject_id: subject_id.to_string(),
+        source_path: path.display().to_string(),
+        channels: z.n_channels,
+        sample_rate_hz,
+        samples_per_channel: z.n_samples,
+        frames: seq,
+        segments: reports,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
 }
 
 // ---------------- ALIGN_NEAREST + SPLIT BY (Fase 3) ----------------
@@ -1115,8 +1265,36 @@ pub fn query_windows(
         step_s,
         max_clipping,
         explain,
-        windows,
+        windows: merge_shard_windows(windows),
     })
+}
+
+/// Mescla janelas de shards intra-sessão com o mesmo instante inicial:
+/// RMS/bandpower ponderados por canais, clipping = máx, flatline = OR.
+/// Sem sharding, os instantes são disjuntos e nada muda.
+fn merge_shard_windows(windows: Vec<WindowSummary>) -> Vec<WindowSummary> {
+    let mut by_ts: std::collections::BTreeMap<i64, WindowSummary> = std::collections::BTreeMap::new();
+    for w in windows {
+        match by_ts.get_mut(&w.start_device_ts_ns) {
+            None => {
+                by_ts.insert(w.start_device_ts_ns, w);
+            }
+            Some(cur) => {
+                let (a, b) = (cur.channels_used as f64, w.channels_used as f64);
+                let total = a + b;
+                cur.mean_rms = (cur.mean_rms * a + w.mean_rms * b) / total;
+                for i in 0..5 {
+                    cur.bandpower_mean[i] =
+                        (cur.bandpower_mean[i] * a + w.bandpower_mean[i] * b) / total;
+                }
+                cur.max_clipping_ratio = cur.max_clipping_ratio.max(w.max_clipping_ratio);
+                cur.any_flatline = cur.any_flatline || w.any_flatline;
+                cur.channels_used += w.channels_used;
+                cur.channel_names_used.extend(w.channel_names_used);
+            }
+        }
+    }
+    by_ts.into_values().collect()
 }
 
 #[derive(Debug, Serialize)]

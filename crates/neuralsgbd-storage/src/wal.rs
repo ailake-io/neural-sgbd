@@ -15,6 +15,21 @@ const WAL_VERSION: u8 = 1;
 const HEADER_LEN: usize = 12; // magic + len + crc
 const PAYLOAD_FIXED: usize = 1 + 8 + 8 + 8 + 2 + 2; // 29
 
+#[cfg(feature = "io-uring")]
+fn encode_payload(frame: &Frame) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(PAYLOAD_FIXED + frame.data.len() * 2);
+    buf.push(WAL_VERSION);
+    buf.extend_from_slice(&frame.seq.to_le_bytes());
+    buf.extend_from_slice(&frame.device_ts_ns.to_le_bytes());
+    buf.extend_from_slice(&frame.ingest_ts_ns.to_le_bytes());
+    buf.extend_from_slice(&frame.n_channels.to_le_bytes());
+    buf.extend_from_slice(&frame.n_samples.to_le_bytes());
+    for &v in &frame.data {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut h = crc32fast::Hasher::new();
     h.update(bytes);
@@ -141,6 +156,123 @@ impl WalWriter {
     }
 }
 
+/// Escritor WAL sobre io_uring (feature `io-uring`, Linux): write + datasync
+/// submetidos em lote por append. Fallback transparente p/ `WalWriter` std
+/// quando o kernel/ambiente não suporta io_uring (`open` retorna ao std).
+#[cfg(feature = "io-uring")]
+pub struct UringWalWriter {
+    ring: io_uring::IoUring,
+    file: std::fs::File,
+    sync_each: bool,
+    pub bytes_written: u64,
+}
+
+#[cfg(feature = "io-uring")]
+impl UringWalWriter {
+    pub fn open(path: impl AsRef<Path>, sync_each: bool) -> io::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let ring = io_uring::IoUring::new(64)?;
+        Ok(Self { ring, file, sync_each, bytes_written: 0 })
+    }
+
+    pub fn append(&mut self, frame: &Frame) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd as _;
+        // registro completo em buffer (lifetime local até completar as CQEs)
+        let payload = encode_payload(frame);
+        let mut record = Vec::with_capacity(HEADER_LEN + payload.len());
+        record.extend_from_slice(&WAL_MAGIC.to_le_bytes());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&crc32(&payload).to_le_bytes());
+        record.extend_from_slice(&payload);
+        {
+            use io_uring::{opcode, types};
+            let write_e = opcode::Write::new(types::Fd(self.file.as_raw_fd()), record.as_ptr(), record.len() as u32).build().user_data(1);
+            unsafe { self.ring.submission().push(&write_e) }
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("io_uring push write: {e}")))?;
+            if self.sync_each {
+                let sync_e = opcode::Fsync::new(io_uring::types::Fd(self.file.as_raw_fd())).flags(io_uring::types::FsyncFlags::DATASYNC).build().user_data(2);
+                unsafe { self.ring.submission().push(&sync_e) }
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("io_uring push fsync: {e}")))?;
+            }
+            self.ring.submit_and_wait(if self.sync_each { 2 } else { 1 })
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("io_uring submit: {e}")))?;
+            while let Some(cqe) = self.ring.completion().next() {
+                if cqe.result() < 0 {
+                    return Err(io::Error::from_raw_os_error(-cqe.result()));
+                }
+            }
+        }
+        self.bytes_written += record.len() as u64;
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd as _;
+        use io_uring::opcode;
+        let sync_e = opcode::Fsync::new(io_uring::types::Fd(self.file.as_raw_fd())).flags(io_uring::types::FsyncFlags::DATASYNC).build().user_data(3);
+        unsafe { self.ring.submission().push(&sync_e) }
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("io_uring push fsync: {e}")))?;
+        self.ring.submit_and_wait(1)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("io_uring submit: {e}")))?;
+        while let Some(cqe) = self.ring.completion().next() {
+            if cqe.result() < 0 {
+                return Err(io::Error::from_raw_os_error(-cqe.result()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Backend de WAL selecionável (std sempre; uring quando pedido+disponível).
+pub enum AnyWalWriter {
+    Std(WalWriter),
+    #[cfg(feature = "io-uring")]
+    Uring(UringWalWriter),
+}
+
+impl AnyWalWriter {
+    pub fn open(path: impl AsRef<Path>, sync_every_frames: usize, use_uring: bool) -> io::Result<Self> {
+        #[cfg(feature = "io-uring")]
+        if use_uring {
+            match UringWalWriter::open(&path, sync_every_frames > 0) {
+                Ok(w) => return Ok(Self::Uring(w)),
+                Err(e) => eprintln!("io_uring indisponível ({e}), usando std"),
+            }
+        }
+        #[cfg(not(feature = "io-uring"))]
+        let _ = use_uring;
+        Ok(Self::Std(WalWriter::open_group_commit(path, sync_every_frames)?))
+    }
+
+    pub fn append(&mut self, frame: &Frame) -> io::Result<()> {
+        match self {
+            Self::Std(w) => w.append(frame),
+            #[cfg(feature = "io-uring")]
+            Self::Uring(w) => w.append(frame),
+        }
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(w) => w.sync(),
+            #[cfg(feature = "io-uring")]
+            Self::Uring(w) => w.sync(),
+        }
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        match self {
+            Self::Std(w) => w.bytes_written,
+            #[cfg(feature = "io-uring")]
+            Self::Uring(w) => w.bytes_written,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WalScan {
     pub frames: Vec<Frame>,
@@ -251,6 +383,28 @@ mod tests {
         let scan2 = read_wal(&path).unwrap();
         assert_eq!(scan2.frames.len(), 3);
         assert!(!scan2.corrupt_tail);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "io-uring")]
+    #[test]
+    fn uring_roundtrip() {
+        let path = tmp("uring");
+        let mut w = match UringWalWriter::open(&path, true) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("io_uring indisponível neste ambiente: {e}");
+                return;
+            }
+        };
+        for i in 0..5u64 {
+            w.append(&frame(i)).unwrap();
+        }
+        w.sync().unwrap();
+        drop(w);
+        let scan = read_wal(&path).unwrap();
+        assert_eq!(scan.frames.len(), 5);
+        assert!(!scan.corrupt_tail);
         let _ = std::fs::remove_file(&path);
     }
 

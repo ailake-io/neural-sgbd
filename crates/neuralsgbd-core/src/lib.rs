@@ -66,6 +66,9 @@ pub struct SignalChunk {
     pub channel_names: Vec<String>,
     /// Canais ausentes neste chunk (bitmap nominal; vazio = nenhum).
     pub missing_channels: Vec<String>,
+    /// Índice/total de shards intra-sessão (0/1 = sem sharding).
+    pub shard_index: u32,
+    pub shard_count: u32,
     pub sample_rate_hz: f64,
     pub start_device_ts_ns: i64,
     pub start_ingest_ts_ns: i64,
@@ -114,6 +117,8 @@ impl SignalChunk {
             session_id: self.session_id.clone(),
             channel_names: self.channel_names.clone(),
             missing_channels: self.missing_channels.clone(),
+            shard_index: self.shard_index,
+            shard_count: self.shard_count,
             sample_rate_hz: self.sample_rate_hz,
             start_device_ts_ns: self.start_device_ts_ns + (start as f64 * dt_per_sample) as i64,
             start_ingest_ts_ns: self.start_ingest_ts_ns + (start as f64 * dt_per_sample) as i64,
@@ -245,6 +250,8 @@ mod tests {
             session_id: "s1".into(),
             channel_names: vec!["A".into(), "B".into()],
             missing_channels: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
             sample_rate_hz: 1000.0,
             start_device_ts_ns: 0,
             start_ingest_ts_ns: 0,

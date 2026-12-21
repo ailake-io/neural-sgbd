@@ -13,6 +13,8 @@ members = [
 [features]
 # Conector serial USB (OpenBCI Cyton) — requer libudev no Linux.
 serial = ["neuralsgbd-connectors/serial"]
+# WAL via io_uring (Linux; fallback std automático)
+io-uring = ["neuralsgbd-storage/io-uring"]
 # SQL completo via Apache DataFusion (pesado; fora do binário leve padrão).
 datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "dep:tokio"]
 

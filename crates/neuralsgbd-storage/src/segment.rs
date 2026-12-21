@@ -94,6 +94,8 @@ fn le_bytes_to_i16s(b: &[u8]) -> Vec<i16> {
     b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
 }
 
+fn default_shard_count() -> u32 { 1 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentHeader {
     pub version: u32,
@@ -106,6 +108,10 @@ pub struct SegmentHeader {
     pub channel_names: Vec<String>,
     #[serde(default)]
     pub missing_channels: Vec<String>,
+    #[serde(default = "default_shard_count")]
+    pub shard_index: u32,
+    #[serde(default = "default_shard_count")]
+    pub shard_count: u32,
     pub sample_rate_hz: f64,
     pub n_samples_per_channel: usize,
     pub clock: ClockSync,
@@ -176,6 +182,8 @@ pub fn write_segment(
         n_channels: chunk.n_channels(),
         channel_names: chunk.channel_names.clone(),
         missing_channels: chunk.missing_channels.clone(),
+        shard_index: chunk.shard_index,
+        shard_count: chunk.shard_count.max(1),
         sample_rate_hz: chunk.sample_rate_hz,
         n_samples_per_channel: chunk.n_samples_per_channel(),
         clock,
@@ -440,6 +448,8 @@ impl SegmentReader {
             session_id: self.header.session_id.clone(),
             channel_names: names,
             missing_channels: missing,
+            shard_index: self.header.shard_index,
+            shard_count: self.header.shard_count,
             sample_rate_hz: self.header.sample_rate_hz,
             start_device_ts_ns: self.header.start_device_ts_ns,
             start_ingest_ts_ns: self.header.start_ingest_ts_ns,
@@ -489,6 +499,8 @@ mod tests {
             session_id: "sess-test".into(),
             channel_names: vec!["Fp1".into(), "Fp2".into(), "Cz".into(), "EOG1".into()],
             missing_channels: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
             sample_rate_hz: 250.0,
             start_device_ts_ns: 1_000_000,
             start_ingest_ts_ns: 1_005_000,

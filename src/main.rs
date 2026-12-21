@@ -42,6 +42,10 @@ enum Cmd {
         #[arg(long, default_value_t = 42)] seed: u64,
         /// Peers do cluster para replicar os segmentos (http://host:porta,...)
         #[arg(long, default_value = "")] peers: String,
+        /// Shards intra-sessão (fatias contíguas de canais)
+        #[arg(long, default_value_t = 1)] shards: usize,
+        /// WAL via io_uring (build --features io-uring; fallback std)
+        #[arg(long)] uring: bool,
     },
     /// Importa EDF/EDF+ (ex.: PhysioNet eegmmidb) para WAL+segmentos+catálogo
     ImportEdf {
@@ -51,6 +55,15 @@ enum Cmd {
         #[arg(long, default_value = "EEGMMI")] protocol: String,
         #[arg(long, default_value_t = 4)] flush_seconds: usize,
         #[arg(long, default_value = "")] peers: String,
+    },
+    /// Importa Zarr v2 [canais × amostras]
+    ImportZarr {
+        #[arg(long)] path: PathBuf,
+        #[arg(long, default_value = "sess-zarr-001")] session: String,
+        #[arg(long, default_value = "S01")] subject: String,
+        #[arg(long, default_value = "ZARR")] protocol: String,
+        #[arg(long, default_value_t = 1000.0)] rate: f64,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
     },
     /// Lista segmentos (com join de sujeito) e tamanhos
     Segments {
@@ -89,6 +102,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10)] seconds: usize,
         /// Replay CSV em tempo real (ritmo de dispositivo; p/ simulações)
         #[arg(long)] pace: bool,
+        #[arg(long)] uring: bool,
     },
     /// Lista equipamentos/conectores suportados e como conectar
     Devices,
@@ -324,12 +338,12 @@ fn main() -> Result<()> {
         Cmd::Shell => {
             run_shell(&db)?;
         }
-        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers } => {
+        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers, shards, uring } => {
             let opts = service::IngestOpts {
                 session_id: session, subject_id: subject, protocol,
                 channels, sample_rate_hz: rate, seconds, flush_seconds,
                 frame_samples: 256,
-                seed, sync_wal: true, wal_sync_every_frames: 1, amplitude: 8000.0,
+                seed, sync_wal: true, wal_sync_every_frames: 1, shard_count: shards, io_uring: uring, amplitude: 8000.0,
             };
             let report = service::ingest_synthetic(&db, &opts)?;
             print_json(&report);
@@ -349,6 +363,10 @@ fn main() -> Result<()> {
                 let n = web::replicate_segments(&db, &report.session_id, &report.subject_id, &protocol, &peer_list)?;
                 eprintln!("cluster: {n} cópia(s) de segmento replicadas para peers");
             }
+        }
+        Cmd::ImportZarr { path, session, subject, protocol, rate, flush_seconds } => {
+            let report = service::import_zarr(&db, &path, &session, &subject, &protocol, rate, flush_seconds)?;
+            print_json(&report);
         }
         Cmd::Segments { session } => {
             let segs = service::segments_with_quality(&db, session.as_deref())?;
@@ -422,7 +440,7 @@ fn main() -> Result<()> {
             }
             if out.is_empty() { println!("(nenhum WAL encontrado)"); }
         }
-        Cmd::Record { source, session, subject, protocol, flush_seconds, max_seconds, channels, rate, seconds, pace } => {
+        Cmd::Record { source, session, subject, protocol, flush_seconds, max_seconds, channels, rate, seconds, pace, uring } => {
             use neuralsgbd_connectors::NeuroSource;
             let mut src: Box<dyn NeuroSource> = if source == "synthetic" {
                 Box::new(neuralsgbd_connectors::SyntheticSource::new(channels, rate as f64, seconds, 256))
@@ -450,7 +468,7 @@ fn main() -> Result<()> {
             } else {
                 anyhow::bail!("--source desconhecido: {source}\nuse synthetic | csv:<path> | openbci-udp:<addr> | openbci-serial:<porta>");
             };
-            let report = service::record_from_source(&db, &session, &subject, &protocol, src.as_mut(), flush_seconds, max_seconds)?;
+            let report = service::record_from_source(&db, &session, &subject, &protocol, src.as_mut(), flush_seconds, max_seconds, uring)?;
             print_json(&report);
         }
         Cmd::Devices => {
@@ -618,7 +636,7 @@ fn main() -> Result<()> {
                 subject_id: "BENCH".into(), protocol: "BENCH".into(),
                 channels, sample_rate_hz: rate, seconds,
                 frame_samples: 256, flush_seconds: 4, seed: 7,
-                sync_wal: false, wal_sync_every_frames: 0, amplitude: 8000.0,
+                sync_wal: false, wal_sync_every_frames: 0, shard_count: 1, io_uring: false, amplitude: 8000.0,
             };
             let r = service::ingest_synthetic(&db, &opts)?;
             let ratio = if r.segments.is_empty() { 0.0 } else {

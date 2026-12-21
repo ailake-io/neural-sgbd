@@ -132,8 +132,9 @@ cargo build --release --features datafusion   # binário ~73 MB (padrão segue 4
 
 Tabelas SQL: `subjects`, `sessions`, `assessments`, `segments`, `signal`
 (amostra a amostra), `signal_windows` (janelas c/ pruning + bandpower).
-UDAF: `bandpower(value_uv, taxa, lo, hi)`; CAR via janela:
-`value_uv - avg(value_uv) OVER (PARTITION BY session_id, sample_idx)`.
+UDAFs: `bandpower(value_uv, taxa, lo, hi)` e `car_mean(v)` — RE_REFERENCE em SQL:
+`value_uv - car_mean(value_uv) OVER (PARTITION BY session_id, segment_file, sample_idx)`;
+excluir canais (EOG): `car_mean(CASE WHEN channel_name LIKE 'EOG%' THEN NULL ELSE value_uv END) OVER (...)`.
 
 Transporte (mesma feature): `nsdb flight --addr 127.0.0.1:7879` (Arrow Flight SQL,
 cliente em `crates/neuralsgbd-datafusion/examples/flight_client.rs`) e

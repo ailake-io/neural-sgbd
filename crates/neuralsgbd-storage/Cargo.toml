@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+io-uring = ["dep:io-uring"]
+
 [dependencies]
+io-uring = { version = "0.7", optional = true }
 neuralsgbd-core = { path = "../neuralsgbd-core" }
 neuralsgbd-dsp = { path = "../neuralsgbd-dsp" }
 serde.workspace = true
