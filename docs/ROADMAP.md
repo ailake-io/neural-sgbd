@@ -23,7 +23,7 @@
 ## Fase 3 — Multi-modal e importadores
 - [x] `ALIGN_NEAREST` multi-taxa/multi-stream via timeline de ingestão (`nsdb align`, DSP testado)
 - [x] Importador EDF/EDF+ (+anotações TAL); CSV via conector `record`
-- [x] Importador BDF (24-bit); Zarr (leitura) pendente
+- [x] Importadores BDF (24-bit) e Zarr v2 (leitura, chaves `/` e `.`)
 - [x] `SPLIT BY subject_id RATIO SEED` determinístico (`nsdb split`)
 - [x] Anotações: consulta `AS OF` + CLI `annotate`/`annotations --as-of`
 
@@ -35,15 +35,27 @@
       RE_REFERENCE = `v - car_mean(v) OVER (PARTITION BY session,segment,sample)`, provado (média CAR = 0)
 - [x] Apache Arrow Flight SQL: servidor `nsdb flight` + cliente de teste (`examples/flight_client.rs`, 2 linhas ✔)
 - [x] pgwire: servidor `nsdb pgwire` somente-leitura com simple **e extended** query protocol (provado com `psql \bind` + parâmetros tipados); metadados Flight SQL idem. Pendente: `PREPARE` via simple query (stateless) e prepared statements Flight
-- [~] Consulta-alvo da proposta: equivalente executável via SQL (`signal_windows`+JOINs+UDAF);
-      forma literal NeuroSQL (`SIGNAL_WINDOWS(...)` como UDTF) segue pendente (DataFusion 44 não tem UDTF estável)
+- [x] Consulta-alvo executável via SQL (`signal_windows`+JOINs+UDAFs) e forma literal
+      `SIGNAL_WINDOWS('sess', duration=>'4s', step=>'2s')` via tradução na camada SQL
+      (DataFusion 44 sem UDTF estável; tradução vale p/ SQL, Flight e pgwire)
 
 ## Fase 5 — Benchmarks & otimização
 - [~] Benchmarks executados: nsdb vs EDF cru, DuckDB, PostgreSQL 18 e TimescaleDB (`scripts/bench_compare*.py`); vs Zarr pendente
 - [x] SIMD AVX2 em delta_encode/somas de channel_stats (fallback escalar; 7.3× no delta); NEON/FFT vetorizada pendentes
-- [ ] io_uring (Linux): desenho pronto em `docs/SCALE_DESIGN.md` (kernel deste ambiente habilitado), implementação pendente
+- [x] io_uring (Linux) no WAL atrás da feature `io-uring` (fallback std automático; provado E2E)
 - [x] HNSW cross-window (`nsdb similar`, hnsw_rs sobre bandpower); cross-subject/multi-sessão pendente
 - [x] Python SDK via PyO3/Maturin (`python/`, provado no CPython 3.14)
+
+## Escala / Cluster-2 (desenho em `docs/SCALE_DESIGN.md`)
+- [x] Sharding intra-sessão local: header `shard_index/count`, ingest fatiado (`--shards N`), janelas mescladas no `query-windows`
+- [ ] Placement distribuído por shard (gravar direto no nó dono do shard) — hoje a replicação copia todos os shards
+- [ ] Raft do catálogo (openraft) + descoberta/gossip + failover de escrita + replicação de WAL
+
+## Produto / operação (pendentes)
+- [ ] Validação com hardware físico (OpenBCI/BLE/LSL de fabricante) — tudo simulado nos protocolos reais até aqui
+- [ ] Banco em arquivo único `.nsdb`; auth/TLS (hoje localhost/trust); backup incremental/PITR; retenção
+- [ ] Binário macOS Intel (runner aposentado — build local); binário Linux musl totalmente estático
+- [ ] Fuzz/soak tests (parsers EDF/WAL sob corrupção contínua)
 
 ## Critério de pronto por fase
 Código + testes automatizados + benchmark reproduzível commitado em `benches/`
