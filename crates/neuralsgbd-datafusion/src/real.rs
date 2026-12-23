@@ -25,10 +25,15 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{MemTable, TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
-use neuralsgbd_catalog::Catalog;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use neuralsgbd_catalog::{Catalog, SegmentRow};
 use std::any::Any;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,6 +42,508 @@ type SchemaRef = Arc<Schema>;
 
 fn field(name: &str, dt: DataType) -> Field {
     Field::new(name, dt, false)
+}
+
+// ---------------- filter pushdown + scan streaming por segmento ----------------
+
+#[derive(Debug, Default, Clone)]
+struct ScanPushdown {
+    session_ids: Option<HashSet<String>>,
+    channel_names: Option<HashSet<String>>,
+    min_device_ts_ns: Option<i64>,
+    max_device_ts_ns: Option<i64>,
+    max_clipping_ratio: Option<f64>,
+}
+
+impl ScanPushdown {
+    fn intersect_set(slot: &mut Option<HashSet<String>>, vals: HashSet<String>) {
+        match slot {
+            Some(cur) => cur.retain(|v| vals.contains(v)),
+            None => *slot = Some(vals),
+        }
+    }
+
+    fn from_filters(filters: &[Expr]) -> Self {
+        let mut p = Self::default();
+        for f in filters {
+            p.apply_expr(f);
+        }
+        p
+    }
+
+    fn apply_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::BinaryExpr(b) => match b.op {
+                Operator::And => {
+                    self.apply_expr(&b.left);
+                    self.apply_expr(&b.right);
+                }
+                Operator::Eq | Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
+                    self.apply_cmp(&b.left, b.op, &b.right);
+                }
+                _ => {}
+            },
+            Expr::InList(in_list) if !in_list.negated => {
+                if let Expr::Column(col) = in_list.expr.as_ref() {
+                    let vals: HashSet<String> = in_list
+                        .list
+                        .iter()
+                        .filter_map(|e| match e {
+                            Expr::Literal(ScalarValue::Utf8(Some(s)))
+                            | Expr::Literal(ScalarValue::LargeUtf8(Some(s))) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !vals.is_empty() {
+                        match col.name.as_str() {
+                            "session_id" => Self::intersect_set(&mut self.session_ids, vals),
+                            "channel_name" => Self::intersect_set(&mut self.channel_names, vals),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_cmp(&mut self, left: &Expr, op: Operator, right: &Expr) {
+        let (col_name, op, lit) = match (left, right) {
+            (Expr::Column(c), Expr::Literal(s)) => (c.name.as_str(), op, s),
+            (Expr::Literal(s), Expr::Column(c)) => {
+                let flipped = match op {
+                    Operator::Gt => Operator::Lt,
+                    Operator::GtEq => Operator::LtEq,
+                    Operator::Lt => Operator::Gt,
+                    Operator::LtEq => Operator::GtEq,
+                    other => other,
+                };
+                (c.name.as_str(), flipped, s)
+            }
+            _ => return,
+        };
+        match (col_name, op, lit) {
+            ("session_id", Operator::Eq, ScalarValue::Utf8(Some(s)))
+            | ("session_id", Operator::Eq, ScalarValue::LargeUtf8(Some(s))) => {
+                Self::intersect_set(&mut self.session_ids, HashSet::from([s.clone()]));
+            }
+            ("channel_name", Operator::Eq, ScalarValue::Utf8(Some(s)))
+            | ("channel_name", Operator::Eq, ScalarValue::LargeUtf8(Some(s))) => {
+                Self::intersect_set(&mut self.channel_names, HashSet::from([s.clone()]));
+            }
+            ("device_ts_ns" | "start_device_ts_ns", Operator::GtEq | Operator::Gt, ScalarValue::Int64(Some(v))) => {
+                self.min_device_ts_ns = Some(self.min_device_ts_ns.map_or(*v, |cur| cur.max(*v)));
+            }
+            ("device_ts_ns" | "start_device_ts_ns", Operator::LtEq | Operator::Lt, ScalarValue::Int64(Some(v))) => {
+                self.max_device_ts_ns = Some(self.max_device_ts_ns.map_or(*v, |cur| cur.min(*v)));
+            }
+            ("max_clipping_ratio", Operator::LtEq | Operator::Lt, ScalarValue::Float64(Some(v))) => {
+                self.max_clipping_ratio = Some(self.max_clipping_ratio.map_or(*v, |cur| cur.min(*v)));
+            }
+            _ => {}
+        }
+    }
+
+    fn matches_segment(&self, seg: &SegmentRow) -> bool {
+        if let Some(ref sids) = self.session_ids {
+            if !sids.contains(&seg.session_id) {
+                return false;
+            }
+        }
+        if let Some(min_ts) = self.min_device_ts_ns {
+            if seg.end_device_ts_ns < min_ts {
+                return false;
+            }
+        }
+        if let Some(max_ts) = self.max_device_ts_ns {
+            if seg.start_device_ts_ns > max_ts {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn load_matching_segments(db: &PathBuf, pushdown: &ScanPushdown) -> DFResult<Vec<SegmentRow>> {
+    let catalog = Catalog::open(db).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let single_session = pushdown
+        .session_ids
+        .as_ref()
+        .filter(|s| s.len() == 1)
+        .and_then(|s| s.iter().next().map(|v| v.as_str()));
+    let segments = catalog
+        .list_segments(single_session)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(segments.into_iter().filter(|s| pushdown.matches_segment(s)).collect())
+}
+
+fn resolve_seg_path(db: &PathBuf, stored: &str) -> PathBuf {
+    if std::path::Path::new(stored).is_absolute() {
+        PathBuf::from(stored)
+    } else {
+        db.join(stored)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StreamKind {
+    Signal,
+    Windows { duration_s: f64, step_s: f64, max_clipping: f64 },
+}
+
+/// ExecutionPlan streaming: lê 1 segmento `.nsg` por vez sob demanda,
+/// aplicando pruning de sessão/canal/timestamp/zone-map, projection e limit.
+#[derive(Debug)]
+struct SegmentStreamExec {
+    db: PathBuf,
+    kind: StreamKind,
+    segments: Vec<SegmentRow>,
+    full_schema: SchemaRef,
+    projection: Option<Vec<usize>>,
+    pushdown: ScanPushdown,
+    limit: Option<usize>,
+    properties: PlanProperties,
+}
+
+impl SegmentStreamExec {
+    fn new(
+        db: PathBuf,
+        kind: StreamKind,
+        segments: Vec<SegmentRow>,
+        full_schema: SchemaRef,
+        projection: Option<&Vec<usize>>,
+        pushdown: ScanPushdown,
+        limit: Option<usize>,
+    ) -> DFResult<Self> {
+        let proj = projection.cloned();
+        let projected_schema = match &proj {
+            Some(indices) => Arc::new(full_schema.project(indices)?),
+            None => full_schema.clone(),
+        };
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(projected_schema),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Ok(Self { db, kind, segments, full_schema, projection: proj, pushdown, limit, properties })
+    }
+}
+
+impl DisplayAs for SegmentStreamExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "NsdbSegmentScan({:?}, segments={}, limit={:?})",
+            self.kind,
+            self.segments.len(),
+            self.limit
+        )
+    }
+}
+
+impl ExecutionPlan for SegmentStreamExec {
+    fn name(&self) -> &str {
+        "NsdbSegmentScan"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn properties(&self) -> &PlanProperties {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        let db = self.db.clone();
+        let kind = self.kind.clone();
+        let segments = self.segments.clone();
+        let full_schema = self.full_schema.clone();
+        let projection = self.projection.clone();
+        let pushdown = self.pushdown.clone();
+        let limit = self.limit;
+        let out_schema = self.schema();
+
+        let stream = futures::stream::unfold(
+            (0usize, 0usize),
+            move |(idx, emitted)| {
+                let db = db.clone();
+                let kind = kind.clone();
+                let segments = segments.clone();
+                let full_schema = full_schema.clone();
+                let projection = projection.clone();
+                let pushdown = pushdown.clone();
+                async move {
+                    let mut i = idx;
+                    let mut count = emitted;
+                    while i < segments.len() {
+                        if let Some(lim) = limit {
+                            if count >= lim {
+                                return None;
+                            }
+                        }
+                        let seg = &segments[i];
+                        i += 1;
+                        let batch_res = match &kind {
+                            StreamKind::Signal => build_signal_segment_batch(
+                                &db,
+                                seg,
+                                &full_schema,
+                                &pushdown,
+                                limit.map(|l| l.saturating_sub(count)),
+                            ),
+                            StreamKind::Windows { duration_s, step_s, max_clipping } => {
+                                build_windows_segment_batch(
+                                    &db,
+                                    seg,
+                                    &full_schema,
+                                    *duration_s,
+                                    *step_s,
+                                    *max_clipping,
+                                    &pushdown,
+                                )
+                            }
+                        };
+                        match batch_res {
+                            Err(e) => return Some((Err(e), (segments.len(), count))),
+                            Ok(None) => continue,
+                            Ok(Some(mut batch)) => {
+                                if batch.num_rows() == 0 {
+                                    continue;
+                                }
+                                if let Some(lim) = limit {
+                                    let rem = lim.saturating_sub(count);
+                                    if batch.num_rows() > rem {
+                                        batch = batch.slice(0, rem);
+                                    }
+                                }
+                                count += batch.num_rows();
+                                let projected = match &projection {
+                                    Some(p) => batch.project(p).map_err(DataFusionError::from),
+                                    None => Ok(batch),
+                                };
+                                return Some((projected, (i, count)));
+                            }
+                        }
+                    }
+                    None
+                }
+            },
+        );
+        Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
+    }
+}
+
+fn build_signal_segment_batch(
+    db: &PathBuf,
+    seg: &SegmentRow,
+    schema: &SchemaRef,
+    pushdown: &ScanPushdown,
+    row_cap: Option<usize>,
+) -> DFResult<Option<RecordBatch>> {
+    let path = resolve_seg_path(db, &seg.path);
+    let reader = neuralsgbd_storage::SegmentReader::open(&path)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let dt = 1e9 / reader.header.sample_rate_hz;
+    let (mut sessions, mut files, mut channels, mut idxs, mut devs, mut ings, mut vals) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    // Pushdown por canal: descomprime SOMENTE os canais pedidos no WHERE.
+    for block in &reader.blocks {
+        let name = &reader.header.channel_names[block.channel_idx];
+        if let Some(ref wanted) = pushdown.channel_names {
+            if !wanted.contains(name) {
+                continue;
+            }
+        }
+        let samples = reader
+            .read_channel(block.channel_idx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        for (i, &v) in samples.iter().enumerate() {
+            let dev_ts = reader.header.start_device_ts_ns + (i as f64 * dt) as i64;
+            if let Some(min_ts) = pushdown.min_device_ts_ns {
+                if dev_ts < min_ts {
+                    continue;
+                }
+            }
+            if let Some(max_ts) = pushdown.max_device_ts_ns {
+                if dev_ts > max_ts {
+                    break;
+                }
+            }
+            sessions.push(seg.session_id.clone());
+            files.push(seg.file_name.clone());
+            channels.push(name.clone());
+            idxs.push(i as u64);
+            devs.push(dev_ts);
+            ings.push(reader.header.clock.device_to_ingest(dev_ts));
+            vals.push(v as i32);
+            if let Some(cap) = row_cap {
+                if vals.len() >= cap {
+                    break;
+                }
+            }
+        }
+        if let Some(cap) = row_cap {
+            if vals.len() >= cap {
+                break;
+            }
+        }
+    }
+    if vals.is_empty() {
+        return Ok(None);
+    }
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(sessions)),
+            Arc::new(StringArray::from(files)),
+            Arc::new(StringArray::from(channels)),
+            Arc::new(UInt64Array::from(idxs)),
+            Arc::new(Int64Array::from(devs)),
+            Arc::new(Int64Array::from(ings)),
+            Arc::new(Int32Array::from(vals)),
+        ],
+    )?;
+    Ok(Some(batch))
+}
+
+fn build_windows_segment_batch(
+    db: &PathBuf,
+    seg: &SegmentRow,
+    schema: &SchemaRef,
+    duration_s: f64,
+    step_s: f64,
+    default_max_clip: f64,
+    pushdown: &ScanPushdown,
+) -> DFResult<Option<RecordBatch>> {
+    let path = resolve_seg_path(db, &seg.path);
+    let reader = neuralsgbd_storage::SegmentReader::open(&path)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let rate = reader.header.sample_rate_hz;
+    let max_clip = pushdown
+        .max_clipping_ratio
+        .map_or(default_max_clip, |c| default_max_clip.min(c));
+    let dur = (duration_s * rate) as usize;
+    let step = ((step_s * rate) as usize).max(1);
+
+    let (mut sess, mut files, mut wi, mut starts, mut tss, mut chs, mut rmss, mut clips, mut bps) = (
+        Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        Vec::new(), Vec::new(), Vec::new(), Vec::<[f64; 5]>::new(),
+    );
+
+    // Fast path: janela única cobrindo o segmento inteiro → zone maps sem descomprimir.
+    if dur > 0 && dur == reader.header.n_samples_per_channel && step >= dur {
+        let mut kept = 0usize;
+        let mut rms_sum = 0.0;
+        let mut bp = [0.0; 5];
+        let mut clip_max = 0.0f64;
+        for block in &reader.blocks {
+            let s = &block.stats;
+            if s.clipping_ratio <= max_clip && !s.flatline {
+                kept += 1;
+                rms_sum += s.rms;
+                clip_max = clip_max.max(s.clipping_ratio);
+                for b in 0..5 {
+                    bp[b] += s.bandpower[b];
+                }
+            }
+        }
+        if kept > 0 {
+            let nch = kept as f64;
+            sess.push(seg.session_id.clone());
+            files.push(seg.file_name.clone());
+            wi.push(0u64);
+            starts.push(0u64);
+            tss.push(reader.header.start_device_ts_ns);
+            chs.push(kept as u64);
+            rmss.push(rms_sum / nch);
+            clips.push(clip_max);
+            bps.push(bp.map(|v| v / nch));
+        }
+    } else {
+        let (chunk, _, _) = reader
+            .read_chunk_where(|s| s.clipping_ratio <= max_clip && !s.flatline)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if chunk.n_channels() == 0 {
+            return Ok(None);
+        }
+        for (index, start) in neuralsgbd_dsp::signal_window_starts(
+            chunk.n_samples_per_channel(),
+            dur,
+            step,
+        )
+        .iter()
+        .enumerate()
+        {
+            let ts = chunk.start_device_ts_ns + (*start as f64 * 1e9 / rate) as i64;
+            if let Some(min_ts) = pushdown.min_device_ts_ns {
+                if ts < min_ts {
+                    continue;
+                }
+            }
+            if let Some(max_ts) = pushdown.max_device_ts_ns {
+                if ts > max_ts {
+                    break;
+                }
+            }
+            let mut rms_sum = 0.0;
+            let mut bp = [0.0; 5];
+            let mut clip_max = 0.0f64;
+            for c in 0..chunk.n_channels() {
+                let st = neuralsgbd_dsp::window_channel_stats(&chunk.channel(c)[*start..start + dur], rate);
+                rms_sum += st.rms;
+                clip_max = clip_max.max(st.clipping_ratio);
+                for b in 0..5 {
+                    bp[b] += st.bandpower[b];
+                }
+            }
+            let nch = chunk.n_channels() as f64;
+            sess.push(seg.session_id.clone());
+            files.push(seg.file_name.clone());
+            wi.push(index as u64);
+            starts.push(*start as u64);
+            tss.push(ts);
+            chs.push(chunk.n_channels() as u64);
+            rmss.push(rms_sum / nch);
+            clips.push(clip_max);
+            bps.push(bp.map(|v| v / nch));
+        }
+    }
+    if sess.is_empty() {
+        return Ok(None);
+    }
+    let col = |i: usize| Float64Array::from(bps.iter().map(|b| b[i]).collect::<Vec<_>>());
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(sess)),
+            Arc::new(StringArray::from(files)),
+            Arc::new(UInt64Array::from(wi)),
+            Arc::new(UInt64Array::from(starts)),
+            Arc::new(Int64Array::from(tss)),
+            Arc::new(UInt64Array::from(chs)),
+            Arc::new(Float64Array::from(rmss)),
+            Arc::new(Float64Array::from(clips)),
+            Arc::new(col(0)),
+            Arc::new(col(1)),
+            Arc::new(col(2)),
+            Arc::new(col(3)),
+            Arc::new(col(4)),
+        ],
+    )?;
+    Ok(Some(batch))
 }
 
 // ---------------- signal (amostra a amostra) ----------------
@@ -60,49 +567,6 @@ impl SignalProvider {
         ]));
         Self { db, schema }
     }
-
-    fn build(&self) -> DFResult<MemTable> {
-        let catalog = Catalog::open(&self.db).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let segments = catalog.list_segments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let (mut sessions, mut files, mut channels, mut idxs, mut devs, mut ings, mut vals) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for seg in &segments {
-            let path = if std::path::Path::new(&seg.path).is_absolute() {
-                PathBuf::from(&seg.path)
-            } else {
-                self.db.join(&seg.path)
-            };
-            let reader = neuralsgbd_storage::SegmentReader::open(&path)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let chunk = reader.read_chunk().map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let dt = 1e9 / reader.header.sample_rate_hz;
-            for (ci, name) in reader.header.channel_names.iter().enumerate() {
-                for (i, &v) in chunk.channel(ci).iter().enumerate() {
-                    sessions.push(seg.session_id.clone());
-                    files.push(seg.file_name.clone());
-                    channels.push(name.clone());
-                    idxs.push(i as u64);
-                    devs.push(reader.header.start_device_ts_ns + (i as f64 * dt) as i64);
-                    ings.push(reader.header.clock.device_to_ingest(
-                        reader.header.start_device_ts_ns + (i as f64 * dt) as i64));
-                    vals.push(v as i32);
-                }
-            }
-        }
-        let batch = RecordBatch::try_new(
-            self.schema.clone(),
-            vec![
-                Arc::new(StringArray::from(sessions)),
-                Arc::new(StringArray::from(files)),
-                Arc::new(StringArray::from(channels)),
-                Arc::new(UInt64Array::from(idxs)),
-                Arc::new(Int64Array::from(devs)),
-                Arc::new(Int64Array::from(ings)),
-                Arc::new(Int32Array::from(vals)),
-            ],
-        )?;
-        MemTable::try_new(self.schema.clone(), vec![vec![batch]])
-    }
 }
 
 #[async_trait]
@@ -118,12 +582,24 @@ impl TableProvider for SignalProvider {
     }
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        self.build()?.scan(state, projection, filters, limit).await
+        let pushdown = ScanPushdown::from_filters(filters);
+        let segments = load_matching_segments(&self.db, &pushdown)?;
+        // Só aplica `limit` direto no scan quando não há filtros residuais além dos empurrados
+        let scan_limit = if filters.is_empty() { limit } else { None };
+        Ok(Arc::new(SegmentStreamExec::new(
+            self.db.clone(),
+            StreamKind::Signal,
+            segments,
+            self.schema.clone(),
+            projection,
+            pushdown,
+            scan_limit,
+        )?))
     }
     fn supports_filters_pushdown(
         &self,
@@ -170,85 +646,6 @@ impl WindowsProvider {
         p.step_s = step_s;
         p
     }
-
-    fn build(&self) -> DFResult<MemTable> {
-        // Reusa o motor: janelas = serviço do binário principal não está
-        // disponível aqui; replicamos via storage+dsp diretamente.
-        let catalog = Catalog::open(&self.db).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let segments = catalog.list_segments(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let (mut sess, mut files, mut wi, mut starts, mut tss, mut chs, mut rmss, mut clips, mut bps) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-             Vec::<[f64; 5]>::new());
-        let rate_fallback = 250.0f64;
-        let _ = rate_fallback;
-        for seg in &segments {
-            let path = if std::path::Path::new(&seg.path).is_absolute() {
-                PathBuf::from(&seg.path)
-            } else {
-                self.db.join(&seg.path)
-            };
-            let reader = neuralsgbd_storage::SegmentReader::open(&path)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let rate = reader.header.sample_rate_hz;
-            let max_clip = self.max_clipping;
-            let (chunk, _, _) = reader
-                .read_chunk_where(|s| s.clipping_ratio <= max_clip && !s.flatline)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            if chunk.n_channels() == 0 {
-                continue;
-            }
-            let dur = (self.duration_s * rate) as usize;
-            let step = ((self.step_s * rate) as usize).max(1);
-            for (index, start) in neuralsgbd_dsp::signal_window_starts(
-                chunk.n_samples_per_channel(), dur, step,
-            )
-            .iter()
-            .enumerate()
-            {
-                let mut rms_sum = 0.0;
-                let mut bp = [0.0; 5];
-                let mut clip_max = 0.0f64;
-                for c in 0..chunk.n_channels() {
-                    let st = neuralsgbd_dsp::channel_stats(&chunk.channel(c)[*start..start + dur], rate);
-                    rms_sum += st.rms;
-                    clip_max = clip_max.max(st.clipping_ratio);
-                    for b in 0..5 {
-                        bp[b] += st.bandpower[b];
-                    }
-                }
-                let nch = chunk.n_channels() as f64;
-                sess.push(seg.session_id.clone());
-                files.push(seg.file_name.clone());
-                wi.push(index as u64);
-                starts.push(*start as u64);
-                tss.push(chunk.start_device_ts_ns + (*start as f64 * 1e9 / rate) as i64);
-                chs.push(chunk.n_channels() as u64);
-                rmss.push(rms_sum / nch);
-                clips.push(clip_max);
-                bps.push(bp.map(|v| v / nch));
-            }
-        }
-        let col = |i: usize| Float64Array::from(bps.iter().map(|b| b[i]).collect::<Vec<_>>());
-        let batch = RecordBatch::try_new(
-            self.schema.clone(),
-            vec![
-                Arc::new(StringArray::from(sess)),
-                Arc::new(StringArray::from(files)),
-                Arc::new(UInt64Array::from(wi)),
-                Arc::new(UInt64Array::from(starts)),
-                Arc::new(Int64Array::from(tss)),
-                Arc::new(UInt64Array::from(chs)),
-                Arc::new(Float64Array::from(rmss)),
-                Arc::new(Float64Array::from(clips)),
-                Arc::new(col(0)),
-                Arc::new(col(1)),
-                Arc::new(col(2)),
-                Arc::new(col(3)),
-                Arc::new(col(4)),
-            ],
-        )?;
-        MemTable::try_new(self.schema.clone(), vec![vec![batch]])
-    }
 }
 
 #[async_trait]
@@ -264,12 +661,27 @@ impl TableProvider for WindowsProvider {
     }
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        self.build()?.scan(state, projection, filters, limit).await
+        let pushdown = ScanPushdown::from_filters(filters);
+        let segments = load_matching_segments(&self.db, &pushdown)?;
+        let scan_limit = if filters.is_empty() { limit } else { None };
+        Ok(Arc::new(SegmentStreamExec::new(
+            self.db.clone(),
+            StreamKind::Windows {
+                duration_s: self.duration_s,
+                step_s: self.step_s,
+                max_clipping: self.max_clipping,
+            },
+            segments,
+            self.schema.clone(),
+            projection,
+            pushdown,
+            scan_limit,
+        )?))
     }
     fn supports_filters_pushdown(
         &self,
@@ -377,7 +789,7 @@ fn catalog_tables(db: &PathBuf) -> DFResult<Vec<(&'static str, MemTable)>> {
         )?,
     ));
 
-    let units = list_all_units(&cat)?;
+    let units = cat.list_all_units().map_err(|e| DataFusionError::External(Box::new(e)))?;
     out.push((
         "units",
         memtable(
@@ -398,10 +810,7 @@ fn catalog_tables(db: &PathBuf) -> DFResult<Vec<(&'static str, MemTable)>> {
         )?,
     ));
 
-    let mut pulses = Vec::new();
-    for s in cat.list_sessions().map_err(|e| DataFusionError::External(Box::new(e)))? {
-        pulses.extend(cat.list_pulses(&s.session_id).map_err(|e| DataFusionError::External(Box::new(e)))?);
-    }
+    let pulses = cat.list_all_pulses().map_err(|e| DataFusionError::External(Box::new(e)))?;
     out.push((
         "stimulation_pulses",
         memtable(
@@ -472,6 +881,24 @@ impl BandpowerAccumulator {
 impl Accumulator for BandpowerAccumulator {
     fn update_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> Result<(), datafusion::error::DataFusionError> {
         if let Some(a) = values[0].as_any().downcast_ref::<Int32Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.values.push(a.value(i) as f32);
+                }
+            }
+        } else if let Some(a) = values[0].as_any().downcast_ref::<Float64Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.values.push(a.value(i) as f32);
+                }
+            }
+        } else if let Some(a) = values[0].as_any().downcast_ref::<Float32Array>() {
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    self.values.push(a.value(i));
+                }
+            }
+        } else if let Some(a) = values[0].as_any().downcast_ref::<datafusion::arrow::array::Int16Array>() {
             for i in 0..a.len() {
                 if !a.is_null(i) {
                     self.values.push(a.value(i) as f32);
@@ -761,6 +1188,9 @@ impl AggregateUDFImpl for CarMeanUdf {
     ) -> datafusion::error::Result<Box<dyn datafusion_expr_common::groups_accumulator::GroupsAccumulator>> {
         Ok(Box::new(CarMeanGroups { sums: Vec::new(), counts: Vec::new() }))
     }
+    fn order_sensitivity(&self) -> datafusion::logical_expr::utils::AggregateOrderSensitivity {
+        datafusion::logical_expr::utils::AggregateOrderSensitivity::Insensitive
+    }
 }
 
 #[derive(Debug)]
@@ -770,13 +1200,14 @@ struct BandpowerUdf {
 
 impl BandpowerUdf {
     fn new() -> Self {
+        use datafusion::logical_expr::TypeSignature;
         Self {
-            signature: Signature::exact(
+            signature: Signature::one_of(
                 vec![
-                    DataType::Int32,
-                    DataType::Float64,
-                    DataType::Float64,
-                    DataType::Float64,
+                    TypeSignature::Exact(vec![DataType::Int32, DataType::Float64, DataType::Float64, DataType::Float64]),
+                    TypeSignature::Exact(vec![DataType::Float64, DataType::Float64, DataType::Float64, DataType::Float64]),
+                    TypeSignature::Exact(vec![DataType::Float32, DataType::Float64, DataType::Float64, DataType::Float64]),
+                    TypeSignature::Exact(vec![DataType::Int16, DataType::Float64, DataType::Float64, DataType::Float64]),
                 ],
                 Volatility::Immutable,
             ),
@@ -1003,14 +1434,6 @@ const NSDB_TABLES: [&str; 9] = [
     "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses", "decoders",
 ];
 
-fn list_all_units(cat: &Catalog) -> DFResult<Vec<neuralsgbd_catalog::UnitRow>> {
-    let mut out = Vec::new();
-    for s in cat.list_sessions().map_err(|e| DataFusionError::External(Box::new(e)))? {
-        out.extend(cat.list_units(&s.session_id).map_err(|e| DataFusionError::External(Box::new(e)))?);
-    }
-    Ok(out)
-}
-
 #[async_trait::async_trait]
 impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
     type FlightService = Self;
@@ -1020,7 +1443,6 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
         query: arrow_flight::sql::CommandStatementQuery,
         request: tonic::Request<arrow_flight::FlightDescriptor>,
     ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
-        use prost::Message as _;
         let df = self.ctx.sql(&query.query).await
             .map_err(|e| tonic::Status::internal(e.to_string()))?;
         let schema: SchemaRef = df.schema().clone().into();
@@ -1204,7 +1626,6 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
 // ---------------- pgwire (protocolo PostgreSQL) ----------------
 
 pub struct NsdbPgWire {
-    ctx: SessionContext,
     db: PathBuf,
     query_parser: Arc<pgwire::api::stmt::NoopQueryParser>,
 }
@@ -1427,7 +1848,6 @@ pub async fn serve_pgwire(db: &PathBuf, addr: &str) -> Result<()> {
     use pgwire::tokio::process_socket;
     let handler = Arc::new(NsdbPgWire {
         db: db.clone(),
-        ctx: build_context(db)?,
         query_parser: Arc::new(pgwire::api::stmt::NoopQueryParser::new()),
     });
     let processor = Arc::new(StatelessMakeHandler::new(handler.clone()));
@@ -1493,4 +1913,96 @@ fn batches_to_string(batches: &[RecordBatch]) -> String {
         out.push_str("(0 linhas)\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuralsgbd_catalog::SessionRow;
+    use neuralsgbd_core::{ClockSync, SignalChunk};
+
+    #[tokio::test]
+    async fn pushdown_streaming_filtra_sessao_canal_e_janelas() {
+        let dir = std::env::temp_dir().join(format!("nsdb_df_wave2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("segments")).unwrap();
+        let cat = Catalog::open(&dir).unwrap();
+        cat.upsert_subject("S1", "S1", "T").unwrap();
+        cat.upsert_rig("R1", "R1", "{}").unwrap();
+        for (sid, amp) in [("sess-a", 4000.0), ("sess-b", 9000.0)] {
+            cat.create_session(
+                &SessionRow {
+                    session_id: sid.into(),
+                    subject_id: "S1".into(),
+                    rig_id: "R1".into(),
+                    protocol: "T".into(),
+                    started_at: String::new(),
+                    sample_rate_hz: 250.0,
+                },
+                "{}",
+            )
+            .unwrap();
+            let mut data = Vec::new();
+            for c in 0..2 {
+                data.extend(neuralsgbd_dsp::synthetic_channel(250, 250.0, c, amp, 7));
+            }
+            let chunk = SignalChunk {
+                session_id: sid.into(),
+                channel_names: vec!["Cz".into(), "Pz".into()],
+                missing_channels: Vec::new(),
+                channel_scales: Vec::new(),
+                channel_offsets: Vec::new(),
+                shard_index: 0,
+                shard_count: 1,
+                sample_rate_hz: 250.0,
+                start_device_ts_ns: 0,
+                start_ingest_ts_ns: 0,
+                end_device_ts_ns: 1_000_000_000,
+                data,
+            };
+            let fname = format!("{sid}_000000_0.nsg");
+            let info = neuralsgbd_storage::write_segment(
+                dir.join("segments").join(&fname),
+                0,
+                &chunk,
+                ClockSync::new(0, 0),
+            )
+            .unwrap();
+            cat.record_segment(
+                &format!("seg-{sid}-0"),
+                sid,
+                &format!("segments/{fname}"),
+                0,
+                0,
+                1_000_000_000,
+                2,
+                250,
+                info.bytes_raw,
+                info.bytes_compressed,
+                "{}",
+            )
+            .unwrap();
+        }
+
+        let res = run_sql(
+            &dir,
+            "SELECT session_id, channel_name, COUNT(*) AS n FROM signal WHERE session_id = 'sess-a' AND channel_name = 'Cz' GROUP BY session_id, channel_name",
+        )
+        .await
+        .unwrap();
+        assert!(res.contains("sess-a | Cz | 250"), "resultado inesperado:\n{res}");
+        assert!(!res.contains("sess-b"));
+        assert!(!res.contains("Pz"));
+
+        let win = run_sql(
+            &dir,
+            "SELECT session_id, channels_used FROM signal_windows WHERE session_id = 'sess-b'",
+        )
+        .await
+        .unwrap();
+        assert!(win.contains("sess-b | 2"), "janelas inesperadas:\n{win}");
+        assert!(!win.contains("sess-a"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
