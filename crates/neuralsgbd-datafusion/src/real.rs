@@ -1434,6 +1434,34 @@ const NSDB_TABLES: [&str; 9] = [
     "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses", "decoders",
 ];
 
+fn live_subscribe_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        field("seq", DataType::UInt64),
+        field("device_ts_ns", DataType::Int64),
+        field("ingest_ts_ns", DataType::Int64),
+        field("n_channels", DataType::Int32),
+        field("n_samples", DataType::Int32),
+        field("mean_rms", DataType::Float64),
+    ]))
+}
+
+/// Reconhece `SUBSCRIBE <session_id> [LIMIT N]` para streaming contínuo no Flight SQL.
+fn parse_subscribe_stmt(query: &str) -> Option<(String, Option<usize>)> {
+    let trimmed = query.trim().trim_end_matches(';').trim();
+    let mut parts = trimmed.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("SUBSCRIBE") {
+        return None;
+    }
+    let session = parts.next()?.trim_matches('\'').trim_matches('"').to_string();
+    let mut limit = None;
+    if let Some(kw) = parts.next() {
+        if kw.eq_ignore_ascii_case("LIMIT") {
+            limit = parts.next().and_then(|n| n.parse().ok());
+        }
+    }
+    Some((session, limit))
+}
+
 #[async_trait::async_trait]
 impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
     type FlightService = Self;
@@ -1443,9 +1471,13 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
         query: arrow_flight::sql::CommandStatementQuery,
         request: tonic::Request<arrow_flight::FlightDescriptor>,
     ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
-        let df = self.ctx.sql(&query.query).await
-            .map_err(|e| tonic::Status::internal(e.to_string()))?;
-        let schema: SchemaRef = df.schema().clone().into();
+        let schema: SchemaRef = if parse_subscribe_stmt(&query.query).is_some() {
+            live_subscribe_schema()
+        } else {
+            let df = self.ctx.sql(&query.query).await
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            df.schema().clone().into()
+        };
         #[allow(deprecated)] // SchemaAsIpc é privado na arrow-flight 53
         let schema_bytes = arrow_flight::utils::flight_data_from_arrow_schema(
             &schema,
@@ -1491,6 +1523,65 @@ impl arrow_flight::sql::server::FlightSqlService for NsdbFlightSql {
     > {
         let query = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+        // Streaming closed-loop contínuo via LiveHub (`SUBSCRIBE <sess> [LIMIT N]`)
+        if let Some((session, limit)) = parse_subscribe_stmt(&query) {
+            let schema = live_subscribe_schema();
+            let ring = neuralsgbd_storage::LiveHub::global().ring_for(&session);
+            let stream = futures::stream::unfold((0u64, 0usize), move |(next_seq, emitted)| {
+                let ring = ring.clone();
+                let schema = schema.clone();
+                async move {
+                    if let Some(max) = limit {
+                        if emitted >= max {
+                            return None;
+                        }
+                    }
+                    let frames = tokio::task::spawn_blocking(move || {
+                        ring.wait_since(next_seq, std::time::Duration::from_millis(500))
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if frames.is_empty() {
+                        // Mantém o stream vivo emitindo batch vazio se sem limite; encerra se limite atingido
+                        let empty = RecordBatch::new_empty(schema);
+                        return Some((Ok(empty), (next_seq, emitted)));
+                    }
+                    let take = limit.map(|m| m.saturating_sub(emitted)).unwrap_or(frames.len());
+                    let slice = &frames[..frames.len().min(take)];
+                    let new_next = slice.last().map(|f| f.seq + 1).unwrap_or(next_seq);
+                    let seqs: Vec<u64> = slice.iter().map(|f| f.seq).collect();
+                    let devs: Vec<i64> = slice.iter().map(|f| f.device_ts_ns).collect();
+                    let ings: Vec<i64> = slice.iter().map(|f| f.ingest_ts_ns).collect();
+                    let nchs: Vec<i32> = slice.iter().map(|f| f.n_channels as i32).collect();
+                    let nss: Vec<i32> = slice.iter().map(|f| f.n_samples as i32).collect();
+                    let rmss: Vec<f64> = slice
+                        .iter()
+                        .map(|f| {
+                            let n = f.data.len().max(1) as f64;
+                            (f.data.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n).sqrt()
+                        })
+                        .collect();
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(UInt64Array::from(seqs)),
+                            Arc::new(Int64Array::from(devs)),
+                            Arc::new(Int64Array::from(ings)),
+                            Arc::new(Int32Array::from(nchs)),
+                            Arc::new(Int32Array::from(nss)),
+                            Arc::new(Float64Array::from(rmss)),
+                        ],
+                    )
+                    .map_err(|e| arrow_flight::error::FlightError::ExternalError(Box::new(e)));
+                    Some((batch, (new_next, emitted + slice.len())))
+                }
+            });
+            let encoder = arrow_flight::encode::FlightDataEncoderBuilder::new().build(stream);
+            let mapped = futures::StreamExt::map(encoder, |r| {
+                r.map_err(|e| tonic::Status::internal(e.to_string()))
+            });
+            return Ok(tonic::Response::new(Box::pin(mapped)));
+        }
         let (rewritten, (win_dur, win_step)) = translate_signal_windows(&query);
         let ctx = build_context_params(&self.db, win_dur, win_step)
             .map_err(|e| tonic::Status::internal(e.to_string()))?;

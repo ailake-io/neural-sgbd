@@ -25,26 +25,37 @@ Proposta original: [`7_sgbd_nativo_para_neurodados_motor_htap_multi_modal.md`](7
 | **Cluster**: nós com DB local, replicação de segmentos entre peers, consulta com fan-out deduplicado | ✅ 2 nós testados ponta-a-ponta |
 | Backup consistente (`VACUUM INTO` + segmentos) e `verify` de integridade total | ✅ |
 
-## Executáveis (Linux / macOS / Windows)
+## Instalação rápida (Linux / macOS / Windows)
 
-Baixe da **[Release v0.1.0](https://github.com/ailake-io/neural-sgbd/releases/tag/v0.1.0)** (com `.sha256`):
+**Linux / macOS (Apple Silicon) — 1 linha:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/ailake-io/neural-sgbd/main/scripts/install.sh | sh
+```
 
-| Plataforma | Arquivo | Tamanho |
+**Windows (PowerShell) — 1 linha:**
+```powershell
+irm https://raw.githubusercontent.com/ailake-io/neural-sgbd/main/scripts/install.ps1 | iex
+```
+
+**Binários diretos nas [GitHub Releases](https://github.com/ailake-io/neural-sgbd/releases)** (com `.sha256` + wheels Python):
+
+| Plataforma | Arquivo | Nota |
 |---|---|---|
-| Linux x86_64 | `nsdb-linux-x86_64` | 4.6 MB (glibc; libzstd estática) |
-| macOS Apple Silicon | `nsdb-macos-arm64` | 3.9 MB |
-| Windows x86_64 | `nsdb-windows-x86_64.exe` | 4.0 MB |
+| Linux x86_64 (estático) | `nsdb-linux-x86_64-static` | musl estático (zero dependência de glibc) |
+| Linux x86_64 | `nsdb-linux-x86_64` | glibc |
+| macOS Apple Silicon | `nsdb-macos-arm64` | arm64 |
+| Windows x86_64 | `nsdb-windows-x86_64.exe` | msvc |
+
+Também há manifests de pacote em [packaging/homebrew/nsdb.rb](packaging/homebrew/nsdb.rb) e [packaging/scoop/nsdb.json](packaging/scoop/nsdb.json).
 
 ```bash
-chmod +x nsdb-linux-x86_64   # Linux/macOS
-sha256sum -c nsdb-linux-x86_64.sha256
-./nsdb-linux-x86_64 --db demo.nsdb ingest-synthetic --channels 64 --rate 250 --seconds 10
-./nsdb-linux-x86_64 --db demo.nsdb serve   # UI em http://127.0.0.1:7878
+nsdb --db demo.nsdb ingest-synthetic --channels 64 --rate 250 --seconds 10
+nsdb --db demo.nsdb serve   # UI multi-canal + WebSocket live em http://127.0.0.1:7878
 ```
 
 Notas: macOS Intel (x86_64) — o runner Intel foi aposentado pelo GitHub; build local
 com `cargo build --release` (requer Rust + `libzstd`). Novas releases: tag `v*` dispara
-o workflow `.github/workflows/release.yml` (builds nativos Win/Mac/Linux + anexa à Release).
+o workflow `.github/workflows/release.yml` (binários nativos Win/Mac/Linux + Linux musl + wheels Python).
 
 ## Build
 
@@ -144,15 +155,31 @@ Conformidade com o protocolo BMI do lab. Nicolelis: **[`docs/NICOLELIS_PROTOCOL.
 (mapa requisito→banco, lacunas: spike units, streaming p/ decodificadores externos,
 1000ch@30kHz num nó). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-## Python SDK (PyO3/Maturin)
+## Python SDK (PyO3/Maturin — dicts nativos, NumPy, PyArrow e MNE)
 
 ```bash
-pip install maturin
-maturin develop --release --manifest-path python/Cargo.toml   # ou maturin build + pip install wheel
-python3 -c "import neuralsgbd, json; db=neuralsgbd.Database('demo.nsdb'); print(db.ingest_synthetic_default(64,1000,10))"
+pip install .   # ou: maturin develop --release --manifest-path python/Cargo.toml
 ```
-API: `Database(path)`, `ingest_synthetic_default`, `query_windows`, `split_by_subject`,
-`register_unit`, `status` (retornos JSON) — provado no CPython 3.14.
+```python
+import neuralsgbd, numpy as np
+
+with neuralsgbd.open("demo.nsdb") as db:
+    db.ingest_array("s1", np.random.randn(8, 1000).astype(np.float32) * 50, 250.0)
+    sig = db.read_signal("s1")                       # sig["data"] -> np.ndarray (8, 1000) float32
+    win = db.query_windows("s1", car=True)           # dict Python nativo
+    tbl = db.to_arrow("s1")                          # pyarrow.Table (Polars/DuckDB/Pandas)
+    raw = db.to_mne("s1")                            # mne.io.RawArray c/ anotações
+    with db.open_session("live", ["Cz", "Pz"], 250.0) as w:
+        w.append_samples(0, np.zeros((2, 25), dtype=np.int16))
+        frames = w.wait_since(0, timeout_ms=50)      # closed-loop < 1 ms (Condvar, sem GIL)
+```
+Stubs de tipagem completos em `python/neuralsgbd.pyi`.
+
+### Streaming closed-loop (< 1 ms) e conectores live
+
+- **WebSocket RFC 6455:** `ws://127.0.0.1:7878/api/ws/live?session=s1` (acorda via `LiveHub`/`Condvar` assim que frames chegam por `POST /api/ingest-frame`, `SessionWriter` ou `record`).
+- **Arrow Flight live subscribe:** `SUBSCRIBE s1 [LIMIT N]` no `nsdb flight` (feature `datafusion`).
+- **Conectores live:** `record --source tcp:127.0.0.1:16572` (ponte universal LSL/BrainFlow/Python sem lib C) e `--source lsl:<nome>` (feature `lsl`, `liblsl` nativo).
 
 ## Limites honestos / roadmap
 

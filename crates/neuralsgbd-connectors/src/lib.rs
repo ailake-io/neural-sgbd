@@ -20,6 +20,10 @@
 pub mod serial;
 #[cfg(feature = "serial")]
 pub use serial::OpenBciSerialSource;
+#[cfg(feature = "lsl")]
+pub mod lsl;
+#[cfg(feature = "lsl")]
+pub use lsl::LslSource;
 
 use neuralsgbd_core::Frame;
 use std::io::{self, BufRead, BufReader, Read};
@@ -348,14 +352,122 @@ impl NeuroSource for SyntheticSource {
     }
 }
 
+// ---------------- TCP live stream (ponte universal de baixa latência) ----------------
+
+/// Fonte TCP streaming (`std` puro, zero deps): abre um listener em `addr`
+/// (ex.: `127.0.0.1:16572`) e aceita um produtor externo (ponte LSL, BrainFlow,
+/// OpenBCI GUI, script Python/C++) enviando:
+/// - 1ª linha: cabeçalho com nomes dos canais separados por vírgula (ex.: `Cz,Pz,Oz`)
+/// - linhas seguintes: amostras por canal separadas por vírgula em µV.
+pub struct TcpStreamSource {
+    reader: BufReader<std::net::TcpStream>,
+    names: Vec<String>,
+    sample_rate_hz: f64,
+    batch_samples: usize,
+    seq: u64,
+    sample_index: u64,
+}
+
+impl TcpStreamSource {
+    pub fn accept(addr: &str, sample_rate_hz: f64, batch_samples: usize) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        let (stream, _) = listener.accept()?;
+        Self::from_stream(stream, sample_rate_hz, batch_samples)
+    }
+
+    pub fn from_stream(
+        stream: std::net::TcpStream,
+        sample_rate_hz: f64,
+        batch_samples: usize,
+    ) -> io::Result<Self> {
+        let mut reader = BufReader::new(stream);
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let names: Vec<String> = header
+            .trim()
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TCP stream: 1ª linha deve conter os nomes dos canais separados por vírgula",
+            ));
+        }
+        Ok(Self {
+            reader,
+            names,
+            sample_rate_hz,
+            batch_samples: batch_samples.max(1),
+            seq: 0,
+            sample_index: 0,
+        })
+    }
+}
+
+impl NeuroSource for TcpStreamSource {
+    fn channel_names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+    fn sample_rate_hz(&self) -> f64 {
+        self.sample_rate_hz
+    }
+    fn device_info(&self) -> DeviceInfo {
+        DeviceInfo {
+            id: "tcp-stream",
+            name: "Stream TCP ao vivo (ponte LSL / BrainFlow / custom)",
+            connection: "TCP",
+            detail: "1ª linha = nomes dos canais CSV; linhas seguintes = amostras em µV",
+        }
+    }
+    fn next_frame(&mut self) -> io::Result<Option<Frame>> {
+        let mut channels: Vec<Vec<i16>> = vec![Vec::with_capacity(self.batch_samples); self.names.len()];
+        let mut line = String::new();
+        while channels[0].len() < self.batch_samples {
+            line.clear();
+            let n = self.reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let vals: Vec<&str> = trimmed.split(',').collect();
+            if vals.len() < self.names.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("TCP stream: {} colunas, esperado {}", vals.len(), self.names.len()),
+                ));
+            }
+            for c in 0..self.names.len() {
+                let v: f64 = vals[c].trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("TCP stream: valor inválido '{}'", vals[c]))
+                })?;
+                channels[c].push(v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+            }
+        }
+        if channels[0].is_empty() {
+            return Ok(None);
+        }
+        let device_ts = (self.sample_index as f64 * 1e9 / self.sample_rate_hz) as i64;
+        self.sample_index += channels[0].len() as u64;
+        let frame = frame_from_channels(self.seq, device_ts, device_ts, &channels)?;
+        self.seq += 1;
+        Ok(Some(frame))
+    }
+}
+
 /// Matriz de equipamentos suportados/planejados (ver docs/EQUIPAMENTOS.md).
 pub fn supported_devices() -> Vec<DeviceInfo> {
     vec![
         DeviceInfo { id: "openbci-cyton", name: "OpenBCI Cyton/Daisy (USB)", connection: "serial 115200 (feature `serial`)", detail: "protocolo binário 0xA0…0xC0; parser testado com pacotes gravados" },
         DeviceInfo { id: "openbci-wifi", name: "OpenBCI WiFi Shield", connection: "UDP", detail: "mesmo pacote do Cyton via datagramas UDP" },
+        DeviceInfo { id: "tcp-stream", name: "Stream TCP ao vivo (ponte universal)", connection: "TCP (`tcp:<host:porta>`)", detail: "baixa latência sem lib C; recebe LSL, BrainFlow, Python/C++ em tempo real" },
+        DeviceInfo { id: "lsl", name: "Lab Streaming Layer (nativo liblsl)", connection: "LSL (`lsl:<nome>` ou `lsl:type:EEG`, feature `lsl`)", detail: "Intan RHX, g.tec, BrainProducts, Muse (MuseLSL); fallback universal via TCP/CSV" },
         DeviceInfo { id: "csv", name: "Qualquer equipamento que exporte CSV", connection: "arquivo", detail: "OpenBCI GUI, Muse, BITalino (conversão), Neurosity…" },
-        DeviceInfo { id: "edf", name: "Qualquer equipamento que exporte EDF/EDF+", connection: "arquivo (import-edf)", detail: "BrainProducts, g.tec, Intan, Nihon Kohden…" },
-        DeviceInfo { id: "lsl", name: "Equipamentos via Lab Streaming Layer", connection: "LSL → scripts/lsl_to_csv.py → CSV", detail: "Intan RHX, g.tec, BrainProducts, Muse (MuseLSL) publicam LSL; fonte nativa via liblsl é evolução (feature)" },
+        DeviceInfo { id: "edf", name: "Qualquer equipamento que exporte EDF/EDF+", connection: "arquivo (import)", detail: "BrainProducts, g.tec, Intan, Nihon Kohden…" },
         DeviceInfo { id: "synthetic", name: "Sinal sintético", connection: "interno", detail: "desenvolvimento/testes" },
     ]
 }
@@ -449,5 +561,31 @@ mod tests {
         let mut n = 1;
         while src.next_frame().unwrap().is_some() { n += 1; }
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn tcp_source_loopback() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            writeln!(s, "Cz,Pz").unwrap();
+            writeln!(s, "10.2,-5.8").unwrap();
+            writeln!(s, "20,30").unwrap();
+            writeln!(s, "40,50").unwrap();
+            s.flush().unwrap();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut src = TcpStreamSource::from_stream(stream, 250.0, 2).unwrap();
+        assert_eq!(src.channel_names(), vec!["Cz", "Pz"]);
+        let f1 = src.next_frame().unwrap().unwrap();
+        assert_eq!(f1.channel(0), &[10, 20]);
+        assert_eq!(f1.channel(1), &[-6, 30]);
+        let f2 = src.next_frame().unwrap().unwrap();
+        assert_eq!(f2.channel(0), &[40]);
+        assert_eq!(f2.channel(1), &[50]);
+        assert!(src.next_frame().unwrap().is_none());
+        writer.join().unwrap();
     }
 }

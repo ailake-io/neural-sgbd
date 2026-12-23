@@ -125,6 +125,132 @@ fn extract_2d_f32(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(usize, us
     Ok((nch, ns, out))
 }
 
+/// Extrai matriz 2D `i16` channel-major `(nch, ns, Vec<i16>)` de NumPy/list.
+fn extract_2d_i16(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(usize, usize, Vec<i16>)> {
+    if let Ok(np) = py.import("numpy") {
+        if let Ok(arr) = np.call_method1("ascontiguousarray", (obj, "<i2")) {
+            let shape: Vec<usize> = arr.getattr("shape")?.extract()?;
+            if shape.len() != 2 {
+                return Err(PyValueError::new_err(format!(
+                    "esperado array 2D [canais, amostras], recebido shape {shape:?}"
+                )));
+            }
+            let bytes: Vec<u8> = arr.call_method0("tobytes")?.extract()?;
+            let n = shape[0] * shape[1];
+            let mut out = vec![0i16; n];
+            for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                *dst = i16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+            return Ok((shape[0], shape[1], out));
+        }
+    }
+    let rows: Vec<Vec<i16>> = obj.extract()?;
+    let nch = rows.len();
+    let ns = rows.first().map(|r| r.len()).unwrap_or(0);
+    if rows.iter().any(|r| r.len() != ns) {
+        return Err(PyValueError::new_err("linhas da matriz 2D com comprimentos divergentes"));
+    }
+    let mut out = Vec::with_capacity(nch * ns);
+    for r in rows {
+        out.extend_from_slice(&r);
+    }
+    Ok((nch, ns, out))
+}
+
+fn frame_to_py(py: Python<'_>, f: &neuralsgbd_core::Frame) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("seq", f.seq)?;
+    dict.set_item("device_ts_ns", f.device_ts_ns)?;
+    dict.set_item("ingest_ts_ns", f.ingest_ts_ns)?;
+    dict.set_item("n_channels", f.n_channels)?;
+    dict.set_item("n_samples", f.n_samples)?;
+    let nch = f.n_channels as usize;
+    let ns = f.n_samples as usize;
+    let data_obj = if let Ok(np) = py.import("numpy") {
+        let mut raw = Vec::with_capacity(f.data.len() * 2);
+        for &v in &f.data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let py_bytes = PyBytes::new(py, &raw);
+        let arr1d = np.call_method1("frombuffer", (py_bytes, "<i2"))?;
+        arr1d.call_method1("reshape", ((nch, ns),))?.call_method0("copy")?.unbind()
+    } else {
+        let outer = PyList::empty(py);
+        for c in 0..nch {
+            outer.append(PyList::new(py, &f.data[c * ns..(c + 1) * ns])?)?;
+        }
+        outer.into_any().unbind()
+    };
+    dict.set_item("data", data_obj)?;
+    Ok(dict.into_any().unbind())
+}
+
+/// Escritor de sessão ao vivo com flush assíncrono em background e acesso
+/// direto ao `RingBuffer` in-memory para decodificadores closed-loop em Python.
+#[pyclass(name = "SessionWriter")]
+struct PySessionWriter {
+    inner: Option<nsdb::service::SessionWriter>,
+}
+
+#[pymethods]
+impl PySessionWriter {
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<Py<PyAny>>,
+        _exc_value: Option<Py<PyAny>>,
+        _traceback: Option<Py<PyAny>>,
+    ) -> PyResult<bool> {
+        if let Some(w) = self.inner.take() {
+            w.finish().map_err(err)?;
+        }
+        Ok(false)
+    }
+
+    /// Insere um bloco 2D `[n_channels, n_samples]` (NumPy ou list) no hot path
+    /// (`RingBuffer` + WAL) e despacha flushes completos em background.
+    fn append_samples(&mut self, py: Python<'_>, device_ts_ns: i64, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (_nch, _ns, flat) = extract_2d_i16(py, data)?;
+        let w = self.inner.as_mut().ok_or_else(|| PyValueError::new_err("SessionWriter já finalizado"))?;
+        w.append_samples(device_ts_ns, &flat).map_err(err)
+    }
+
+    /// Snapshot imediato dos frames no `RingBuffer` em memória (closed-loop sem disco).
+    fn ring_snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let w = self.inner.as_ref().ok_or_else(|| PyValueError::new_err("SessionWriter já finalizado"))?;
+        let frames = w.ring().snapshot();
+        let list = PyList::empty(py);
+        for f in &frames {
+            list.append(frame_to_py(py, f)?)?;
+        }
+        Ok(list.into_any().unbind())
+    }
+
+    /// Aguarda novos frames (`seq >= min_seq`) liberando o GIL via `Condvar` (< 1 ms).
+    #[pyo3(signature = (min_seq, timeout_ms=100))]
+    fn wait_since(&self, py: Python<'_>, min_seq: u64, timeout_ms: u64) -> PyResult<Py<PyAny>> {
+        let w = self.inner.as_ref().ok_or_else(|| PyValueError::new_err("SessionWriter já finalizado"))?;
+        let ring = w.ring();
+        let frames = py.detach(move || ring.wait_since(min_seq, std::time::Duration::from_millis(timeout_ms)));
+        let list = PyList::empty(py);
+        for f in &frames {
+            list.append(frame_to_py(py, f)?)?;
+        }
+        Ok(list.into_any().unbind())
+    }
+
+    /// Finaliza a sessão, aguarda o flush assíncrono em background e retorna `RecordReport`.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let w = self.inner.take().ok_or_else(|| PyValueError::new_err("SessionWriter já finalizado"))?;
+        let rep = w.finish().map_err(err)?;
+        to_py(py, &rep)
+    }
+}
+
 #[pyclass(name = "Database")]
 struct PyDatabase {
     db: Database,
@@ -424,6 +550,184 @@ impl PyDatabase {
         to_py(py, &p)
     }
 
+    /// Abre um `SessionWriter` streaming com flush assíncrono em background
+    /// e `RingBuffer` acessível para closed-loop no mesmo processo.
+    #[pyo3(signature = (session_id, channel_names, sample_rate_hz, subject_id="S01", protocol="LIVE", flush_seconds=4, wal_sync_every_frames=16))]
+    #[allow(clippy::too_many_arguments)]
+    fn open_session(
+        &self,
+        session_id: String,
+        channel_names: Vec<String>,
+        sample_rate_hz: f64,
+        subject_id: &str,
+        protocol: &str,
+        flush_seconds: usize,
+        wal_sync_every_frames: usize,
+    ) -> PyResult<PySessionWriter> {
+        let w = nsdb::service::SessionWriter::open(
+            self.db.path(),
+            &session_id,
+            subject_id,
+            protocol,
+            &channel_names,
+            sample_rate_hz,
+            flush_seconds,
+            wal_sync_every_frames,
+        )
+        .map_err(err)?;
+        Ok(PySessionWriter { inner: Some(w) })
+    }
+
+    /// Publica 1 frame ao vivo diretamente no `LiveHub` + WAL (baixa latência).
+    fn ingest_live_frame(
+        &self,
+        py: Python<'_>,
+        session_id: String,
+        device_ts_ns: i64,
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (nch, ns, flat) = extract_2d_i16(py, data)?;
+        let summary = nsdb::service::ingest_live_frame(
+            self.db.path(),
+            &session_id,
+            device_ts_ns,
+            nch as u16,
+            ns as u16,
+            flat,
+        )
+        .map_err(err)?;
+        to_py(py, &summary)
+    }
+
+    /// Retorna o sinal como `pyarrow.Table` (zero-copy sobre NumPy: coluna
+    /// `device_ts_ns` int64 + 1 coluna float32 em µV por canal).
+    /// Compatível com DuckDB, Polars (`pl.from_arrow`) e Pandas (`.to_pandas()`).
+    #[pyo3(signature = (session_id, channels=None, start_s=None, end_s=None))]
+    fn to_arrow(
+        &self,
+        py: Python<'_>,
+        session_id: String,
+        channels: Option<Vec<String>>,
+        start_s: Option<f64>,
+        end_s: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let pa = py.import("pyarrow").map_err(|_| {
+            PyValueError::new_err("to_arrow requer o pacote Python 'pyarrow' instalado (pip install pyarrow)")
+        })?;
+        let np = py.import("numpy").map_err(|_| {
+            PyValueError::new_err("to_arrow requer o pacote Python 'numpy' instalado (pip install numpy)")
+        })?;
+        let sig = self
+            .db
+            .read_signal(&session_id, channels.as_deref(), start_s, end_s)
+            .map_err(err)?;
+        let nch = sig.channel_names.len();
+        let ns = sig.n_samples;
+        let dt_ns = 1e9 / sig.sample_rate_hz.max(1e-9);
+        let ts_vec: Vec<i64> = (0..ns)
+            .map(|i| sig.start_device_ts_ns + (i as f64 * dt_ns) as i64)
+            .collect();
+        let cols = PyDict::new(py);
+        cols.set_item("device_ts_ns", np.call_method1("array", (ts_vec, "int64"))?)?;
+        let arr2d = f32_to_numpy_or_list(py, &sig.data_uv, nch, ns)?;
+        let arr_bound = arr2d.bind(py);
+        for (i, name) in sig.channel_names.iter().enumerate() {
+            cols.set_item(name, arr_bound.get_item(i)?)?;
+        }
+        Ok(pa.call_method1("table", (cols,))?.unbind())
+    }
+
+    /// Retorna resultados de `query_windows` diretamente como `pyarrow.Table`.
+    #[pyo3(signature = (session_id, duration_s=1.0, step_s=1.0, max_clipping=0.01, car=false, exclude=None, channels=None, start_s=None, end_s=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn windows_to_arrow(
+        &self,
+        py: Python<'_>,
+        session_id: String,
+        duration_s: f64,
+        step_s: f64,
+        max_clipping: f64,
+        car: bool,
+        exclude: Option<Vec<String>>,
+        channels: Option<Vec<String>>,
+        start_s: Option<f64>,
+        end_s: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let pa = py.import("pyarrow").map_err(|_| {
+            PyValueError::new_err("windows_to_arrow requer 'pyarrow' instalado (pip install pyarrow)")
+        })?;
+        let opts = nsdb::service::QueryWindowsOpts {
+            duration_s,
+            step_s,
+            max_clipping,
+            car,
+            exclude_car: exclude.unwrap_or_else(|| vec!["EOG".into()]),
+            channels,
+            start_s,
+            end_s,
+        };
+        let r = self.db.query_windows_with_opts(&session_id, &opts).map_err(err)?;
+        let cols = PyDict::new(py);
+        cols.set_item("segment_seq", r.windows.iter().map(|w| w.segment_seq).collect::<Vec<_>>())?;
+        cols.set_item("window_index", r.windows.iter().map(|w| w.window_index).collect::<Vec<_>>())?;
+        cols.set_item("start_sample", r.windows.iter().map(|w| w.start_sample).collect::<Vec<_>>())?;
+        cols.set_item("start_device_ts_ns", r.windows.iter().map(|w| w.start_device_ts_ns).collect::<Vec<_>>())?;
+        cols.set_item("channels_used", r.windows.iter().map(|w| w.channels_used).collect::<Vec<_>>())?;
+        cols.set_item("mean_rms", r.windows.iter().map(|w| w.mean_rms).collect::<Vec<_>>())?;
+        cols.set_item("max_clipping_ratio", r.windows.iter().map(|w| w.max_clipping_ratio).collect::<Vec<_>>())?;
+        cols.set_item("bandpower_delta", r.windows.iter().map(|w| w.bandpower_mean[0]).collect::<Vec<_>>())?;
+        cols.set_item("bandpower_theta", r.windows.iter().map(|w| w.bandpower_mean[1]).collect::<Vec<_>>())?;
+        cols.set_item("bandpower_alpha", r.windows.iter().map(|w| w.bandpower_mean[2]).collect::<Vec<_>>())?;
+        cols.set_item("bandpower_beta", r.windows.iter().map(|w| w.bandpower_mean[3]).collect::<Vec<_>>())?;
+        cols.set_item("bandpower_gamma", r.windows.iter().map(|w| w.bandpower_mean[4]).collect::<Vec<_>>())?;
+        Ok(pa.call_method1("table", (cols,))?.unbind())
+    }
+
+    /// Exporta a sessão diretamente como `mne.io.RawArray` (converte µV → Volts
+    /// e anexa as anotações da sessão como `mne.Annotations`).
+    #[pyo3(signature = (session_id, channels=None, start_s=None, end_s=None, ch_types="eeg"))]
+    fn to_mne(
+        &self,
+        py: Python<'_>,
+        session_id: String,
+        channels: Option<Vec<String>>,
+        start_s: Option<f64>,
+        end_s: Option<f64>,
+        ch_types: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let mne = py.import("mne").map_err(|_| {
+            PyValueError::new_err("to_mne requer o pacote Python 'mne' instalado (pip install mne)")
+        })?;
+        let sig = self
+            .db
+            .read_signal(&session_id, channels.as_deref(), start_s, end_s)
+            .map_err(err)?;
+        let nch = sig.channel_names.len();
+        let ns = sig.n_samples;
+        // MNE usa Volts (1 µV = 1e-6 V)
+        let data_v: Vec<f32> = sig.data_uv.iter().map(|&x| x * 1e-6).collect();
+        let arr_v = f32_to_numpy_or_list(py, &data_v, nch, ns)?;
+        let info = mne.call_method1("create_info", (&sig.channel_names, sig.sample_rate_hz, ch_types))?;
+        let raw = mne.getattr("io")?.call_method1("RawArray", (arr_v, info))?;
+        if let Ok(anns) = self.db.annotations(&session_id, None) {
+            if !anns.is_empty() {
+                let onsets: Vec<f64> = anns
+                    .iter()
+                    .map(|a| (a.device_ts_ns - sig.start_device_ts_ns) as f64 / 1e9)
+                    .collect();
+                let durations = vec![0.0f64; anns.len()];
+                let descriptions: Vec<String> = anns
+                    .iter()
+                    .map(|a| format!("{}:{}", a.kind, a.payload_json))
+                    .collect();
+                let mne_anns = mne.call_method1("Annotations", (onsets, durations, descriptions))?;
+                raw.call_method1("set_annotations", (mne_anns,))?;
+            }
+        }
+        Ok(raw.unbind())
+    }
+
+    /// Registra decodificador treinado; retorna dict nativo.
     #[pyo3(signature = (name, algorithm="wiener", trained_on_session="", params_json="{}"))]
     fn register_decoder(
         &self,
@@ -450,6 +754,7 @@ fn open(path: String) -> PyResult<PyDatabase> {
 #[pymodule]
 fn neuralsgbd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
+    m.add_class::<PySessionWriter>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     Ok(())
 }

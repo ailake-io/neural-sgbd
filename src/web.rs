@@ -72,33 +72,186 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
     Ok(())
 }
 
-/// SSE contínuo: emite os últimos frames e depois só os bytes novos do WAL
-/// a partir do último offset válido (leitura incremental O(novos bytes)).
+/// SHA-1 puro (RFC 3174) usado exclusivamente no handshake WebSocket RFC 6455.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, &h) in [h0, h1, h2, h3, h4].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h.to_be_bytes());
+    }
+    out
+}
+
+pub fn ws_accept_key(sec_key: &str) -> String {
+    let combined = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", sec_key.trim());
+    b64_encode(&sha1(combined.as_bytes()))
+}
+
+fn ws_send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut hdr = Vec::with_capacity(10);
+    hdr.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        hdr.push(len as u8);
+    } else if len <= 65535 {
+        hdr.push(126);
+        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        hdr.push(127);
+        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&hdr)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+/// WebSocket RFC 6455 closed-loop (`/api/ws/live?session=...`): assina
+/// diretamente o `RingBuffer` in-memory via `LiveHub::wait_since` (acorda em
+/// microssegundos sem polling de disco), com fallback incremental ao WAL.
+fn stream_live_ws(db: &PathBuf, params: &HashMap<String, String>, head: &str, stream: &mut TcpStream) {
+    let Some(key) = header_val(head, "sec-websocket-key") else {
+        let _ = respond(stream, 400, "text/plain", b"Missing Sec-WebSocket-Key");
+        return;
+    };
+    let accept = ws_accept_key(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    let session = q(params, "session", "").to_string();
+    let ring = neuralsgbd_storage::LiveHub::global().ring_for(&session);
+    let mut next_ring_seq: u64 = 0;
+    let mut wal_offset: u64 = 0;
+    let mut last_sent_seq: i64 = -1;
+    let mut last_ping = std::time::Instant::now();
+
+    loop {
+        // 1) Caminho quente in-memory: acorda imediatamente via Condvar (< 1 ms).
+        let live_frames = ring.wait_since(next_ring_seq, std::time::Duration::from_millis(150));
+        if !live_frames.is_empty() {
+            for f in &live_frames {
+                next_ring_seq = f.seq + 1;
+                if f.seq as i64 > last_sent_seq {
+                    last_sent_seq = f.seq as i64;
+                    let summary = service::summarize_tail_frame(f);
+                    let json = serde_json::to_string(&summary).unwrap_or_default();
+                    if ws_send_frame(stream, 0x1, json.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        // 2) Fallback incremental no WAL (quando outro processo grava no disco).
+        if let Ok((frames, new_off)) = service::tail_frames_since(db, &session, wal_offset, 50) {
+            wal_offset = new_off;
+            for f in &frames {
+                if f.seq as i64 > last_sent_seq {
+                    last_sent_seq = f.seq as i64;
+                    let json = serde_json::to_string(f).unwrap_or_default();
+                    if ws_send_frame(stream, 0x1, json.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if last_ping.elapsed() >= std::time::Duration::from_secs(10) {
+            last_ping = std::time::Instant::now();
+            if ws_send_frame(stream, 0x9, b"ping").is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// SSE contínuo: acorda via `LiveHub` (baixa latência) e faz fallback
+/// incremental no WAL a partir do último offset válido.
 fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut TcpStream) {
     let session = q(params, "session", "").to_string();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
+    let ring = neuralsgbd_storage::LiveHub::global().ring_for(&session);
+    let mut next_ring_seq: u64 = 0;
     let mut last_seq: i64 = -1;
     let mut offset: u64 = 0;
     let mut last_ping = std::time::Instant::now();
     loop {
-        match service::tail_frames_since(db, &session, offset, 50) {
-            Ok((frames, new_offset)) => {
-                offset = new_offset;
-                for f in &frames {
-                    if f.seq as i64 > last_seq {
-                        last_seq = f.seq as i64;
-                        let line = format!("data: {}\n\n", serde_json::to_string(f).unwrap_or_default());
-                        if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-                            return;
-                        }
+        let live_frames = ring.wait_since(next_ring_seq, std::time::Duration::from_millis(150));
+        if !live_frames.is_empty() {
+            for f in &live_frames {
+                next_ring_seq = f.seq + 1;
+                if f.seq as i64 > last_seq {
+                    last_seq = f.seq as i64;
+                    let summary = service::summarize_tail_frame(f);
+                    let line = format!("data: {}\n\n", serde_json::to_string(&summary).unwrap_or_default());
+                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                        return;
                     }
                 }
             }
-            Err(_) => {
-                // WAL ainda inexistente (sessão não iniciada): aguarda e tenta de novo
+            continue;
+        }
+        if let Ok((frames, new_offset)) = service::tail_frames_since(db, &session, offset, 50) {
+            offset = new_offset;
+            for f in &frames {
+                if f.seq as i64 > last_seq {
+                    last_seq = f.seq as i64;
+                    let line = format!("data: {}\n\n", serde_json::to_string(f).unwrap_or_default());
+                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                }
             }
         }
         if last_ping.elapsed() >= std::time::Duration::from_secs(5) {
@@ -108,7 +261,6 @@ fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut 
             }
             let _ = stream.flush();
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -201,7 +353,12 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
     if method == "OPTIONS" {
         return respond(&mut stream, 200, "text/plain", b"");
     }
-    // Streaming subscribe (SSE): frames novos do WAL assim que são gravados.
+    // WebSocket closed-loop direto no RingBuffer (< 1 ms de wakeup).
+    if method == "GET" && path == "/api/ws/live" {
+        stream_live_ws(&db, &params, &head, &mut stream);
+        return Ok(());
+    }
+    // Streaming subscribe (SSE): LiveHub + fallback WAL incremental.
     if method == "GET" && path == "/api/stream/tail" {
         stream_tail_sse(&db, &params, &mut stream);
         return Ok(());
@@ -328,6 +485,19 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
                         "engine": "lite"
                     }))
                 }
+            }
+            ("POST", "/api/ingest-frame") => {
+                let b: Value = serde_json::from_str(&body).context("JSON inválido em /api/ingest-frame")?;
+                let session = b["session_id"].as_str().unwrap_or("live");
+                let dev_ts = b["device_ts_ns"].as_i64().unwrap_or(0);
+                let nch = b["n_channels"].as_u64().unwrap_or(1) as u16;
+                let ns = b["n_samples"].as_u64().unwrap_or(1) as u16;
+                let data: Vec<i16> = b["data"]
+                    .as_array()
+                    .map(|arr| arr.iter().map(|v| v.as_i64().unwrap_or(0) as i16).collect())
+                    .unwrap_or_default();
+                let summary = service::ingest_live_frame(&db, session, dev_ts, nch, ns, data)?;
+                Ok(serde_json::to_value(summary)?)
             }
             ("POST", "/api/ingest-synthetic") => {
                 let b: IngestBody = serde_json::from_str(&body).unwrap_or_default();
@@ -640,5 +810,14 @@ mod tests {
         let head = std::str::from_utf8(&raw[..end]).unwrap();
         assert_eq!(parse_content_length(head), payload.len());
         assert_eq!(&raw[end + 4..], payload.as_bytes());
+    }
+
+    #[test]
+    fn websocket_rfc6455_accept_vector() {
+        // Vetor oficial da RFC 6455 §1.3
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 }

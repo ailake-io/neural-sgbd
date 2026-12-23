@@ -130,7 +130,7 @@ enum Cmd {
     Backup {
         #[arg(long)] to: PathBuf,
     },
-    /// Grava de um equipamento/fonte: synthetic | csv:<path> | openbci-udp:<addr> | openbci-serial:<porta>
+    /// Grava de um equipamento/fonte: synthetic | csv:<path> | tcp:<addr> | lsl:<nome> | openbci-udp:<addr> | openbci-serial:<porta>
     Record {
         #[arg(long)] source: String,
         #[arg(long, default_value = "sess-rec-001")] session: String,
@@ -663,6 +663,21 @@ fn main() -> Result<()> {
                     neuralsgbd_connectors::CsvSource::open(path, rate as f64, 256)
                 };
                 Box::new(csv.with_context(|| format!("abrir CSV {path}"))?)
+            } else if let Some(addr) = source.strip_prefix("tcp:") {
+                eprintln!("aguardando produtor TCP em {addr} (1ª linha = nomes dos canais CSV)...");
+                Box::new(neuralsgbd_connectors::TcpStreamSource::accept(addr, rate as f64, 32)
+                    .with_context(|| format!("aceitar stream TCP em {addr}"))?)
+            } else if let Some(stream_q) = source.strip_prefix("lsl:") {
+                #[cfg(feature = "lsl")]
+                {
+                    Box::new(neuralsgbd_connectors::LslSource::connect(stream_q, 32, 10.0)
+                        .with_context(|| format!("conectar ao stream LSL '{stream_q}'"))?)
+                }
+                #[cfg(not(feature = "lsl"))]
+                {
+                    let _ = stream_q;
+                    anyhow::bail!("LSL nativo requer build com --features lsl (ou use --source tcp:127.0.0.1:16572 com ponte LSL)");
+                }
             } else if let Some(addr) = source.strip_prefix("openbci-udp:") {
                 Box::new(neuralsgbd_connectors::OpenBciUdpSource::bind(addr)
                     .with_context(|| format!("bind UDP {addr} (configure o WiFi Shield para este endereço)"))?)
@@ -678,7 +693,7 @@ fn main() -> Result<()> {
                     anyhow::bail!("fonte serial requer build com --features serial (requer libudev no Linux)");
                 }
             } else {
-                anyhow::bail!("--source desconhecido: {source}\nuse synthetic | csv:<path> | openbci-udp:<addr> | openbci-serial:<porta>");
+                anyhow::bail!("--source desconhecido: {source}\nuse synthetic | csv:<path> | tcp:<addr> | lsl:<nome> | openbci-udp:<addr> | openbci-serial:<porta>");
             };
             let report = service::record_from_source(&db, &session, &subject, &protocol, src.as_mut(), flush_seconds, max_seconds, uring)?;
             print_json(&report);

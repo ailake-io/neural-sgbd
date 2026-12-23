@@ -9,8 +9,11 @@ description = "Conectores de equipamentos de neurodados (OpenBCI serial/UDP, CSV
 neuralsgbd-core = { path = "../neuralsgbd-core" }
 neuralsgbd-dsp = { path = "../neuralsgbd-dsp" }
 serialport = { version = "4", optional = true }
+lsl = { version = "0.1", optional = true }
 
 [features]
 default = []
 # Requer libudev no Linux (pacote do sistema); a lógica de pacote é testada sem hardware.
 serial = ["dep:serialport"]
+# Lab Streaming Layer nativo via liblsl (requer liblsl / CMake no build).
+lsl = ["dep:lsl"]

@@ -13,13 +13,15 @@ members = [
 [features]
 # Conector serial USB (OpenBCI Cyton) — requer libudev no Linux.
 serial = ["neuralsgbd-connectors/serial"]
+# Lab Streaming Layer nativo via liblsl (requer liblsl/CMake).
+lsl = ["neuralsgbd-connectors/lsl"]
 # WAL via io_uring (Linux; fallback std automático)
 io-uring = ["neuralsgbd-storage/io-uring"]
 # SQL completo via Apache DataFusion (pesado; fora do binário leve padrão).
 datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "dep:tokio"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "SGBD nativo para neurodados e BCI — motor HTAP multi-modal"

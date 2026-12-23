@@ -265,8 +265,8 @@ window.addEventListener('mousemove',e=>{
 });
 $('btnResetZoom').onclick=()=>{waveState.zoom=1;waveState.pan=0;drawWave()};
 
-// Osciloscópio live (SSE incremental)
-let liveEs=null,scopePts=[];
+// Osciloscópio live: WebSocket RFC 6455 direto no RingBuffer (<1ms) com fallback SSE
+let liveConn=null,scopePts=[];
 function drawScope(){
   const c=$('scope'),x=c.getContext('2d'),W=c.width,H=c.height;
   x.clearRect(0,0,W,H);
@@ -276,19 +276,31 @@ function drawScope(){
   scopePts.forEach((v,i)=>{const px=i/(scopePts.length-1)*W,py=H-8-(v/mx)*(H-16);i?x.lineTo(px,py):x.moveTo(px,py)});
   x.stroke();
 }
-$('btnLive').onclick=()=>{
-  if(liveEs){liveEs.close();liveEs=null;$('btnLive').textContent='▶ Live osciloscópio (SSE)';$('liveLog').textContent='stream encerrado';return}
-  const sess=$('selSession').value; if(!sess)return;
-  scopePts=[]; $('scope').style.display='block';
-  liveEs=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
-  $('btnLive').textContent='⏹ Parar live osciloscópio';
-  liveEs.onmessage=e=>{try{
-    const f=JSON.parse(e.data);
+function onLiveFrame(raw,proto){
+  try{
+    const f=JSON.parse(raw);
     scopePts.push(f.mean_rms); if(scopePts.length>120)scopePts.shift();
     drawScope();
-    $('liveLog').textContent=`seq ${f.seq} · RMS ${fmt(f.mean_rms,1)} · ${f.n_channels}ch×${f.n_samples}`;
-  }catch(_){}};
-  liveEs.onerror=()=>{$('liveLog').textContent='stream desconectado (servidor/gravação encerrados?)'};
+    const latMs=f.ingest_ts_ns>0?Math.max(0,(Date.now()-f.ingest_ts_ns/1e6)).toFixed(1)+'ms':'—';
+    $('liveLog').textContent=`[${proto}] seq ${f.seq} · RMS ${fmt(f.mean_rms,1)} · ${f.n_channels}ch×${f.n_samples} · lat ${latMs}`;
+  }catch(_){}
+}
+$('btnLive').onclick=()=>{
+  if(liveConn){liveConn.close();liveConn=null;$('btnLive').textContent='▶ Live osciloscópio (WS/SSE)';$('liveLog').textContent='stream encerrado';return}
+  const sess=$('selSession').value; if(!sess)return;
+  scopePts=[]; $('scope').style.display='block';
+  $('btnLive').textContent='⏹ Parar live osciloscópio';
+  const wsProto=location.protocol==='https:'?'wss:':'ws:';
+  const ws=new WebSocket(`${wsProto}//${location.host}/api/ws/live?session=${encodeURIComponent(sess)}`);
+  liveConn=ws;
+  ws.onmessage=e=>onLiveFrame(e.data,'WS');
+  ws.onerror=()=>{
+    if(liveConn!==ws)return;
+    const es=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
+    liveConn=es;
+    es.onmessage=e=>onLiveFrame(e.data,'SSE');
+    es.onerror=()=>{$('liveLog').textContent='stream desconectado'};
+  };
 };
 
 $('btnDemo').onclick=async()=>{try{$('err').textContent='';$('btnDemo').textContent='⏳ gerando…';

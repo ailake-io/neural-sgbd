@@ -2,7 +2,53 @@ from typing import Any, Optional, Sequence
 
 def open(path: str) -> "Database": ...
 
+class SessionWriter:
+    def __enter__(self) -> "SessionWriter": ...
+    def __exit__(self, exc_type: Any = None, exc_value: Any = None, traceback: Any = None) -> bool: ...
+    def append_samples(self, device_ts_ns: int, data: Any) -> None: ...
+    def ring_snapshot(self) -> list[dict[str, Any]]: ...
+    def wait_since(self, min_seq: int, timeout_ms: int = 100) -> list[dict[str, Any]]: ...
+    def finish(self) -> dict[str, Any]: ...
+
 class Database:
+    def open_session(
+        self,
+        session_id: str,
+        channel_names: Sequence[str],
+        sample_rate_hz: float,
+        subject_id: str = "S01",
+        protocol: str = "LIVE",
+        flush_seconds: int = 4,
+        wal_sync_every_frames: int = 16,
+    ) -> SessionWriter: ...
+    def ingest_live_frame(self, session_id: str, device_ts_ns: int, data: Any) -> dict[str, Any]: ...
+    def to_arrow(
+        self,
+        session_id: str,
+        channels: Optional[Sequence[str]] = None,
+        start_s: Optional[float] = None,
+        end_s: Optional[float] = None,
+    ) -> Any: ...
+    def windows_to_arrow(
+        self,
+        session_id: str,
+        duration_s: float = 1.0,
+        step_s: float = 1.0,
+        max_clipping: float = 0.01,
+        car: bool = False,
+        exclude: Optional[Sequence[str]] = None,
+        channels: Optional[Sequence[str]] = None,
+        start_s: Optional[float] = None,
+        end_s: Optional[float] = None,
+    ) -> Any: ...
+    def to_mne(
+        self,
+        session_id: str,
+        channels: Optional[Sequence[str]] = None,
+        start_s: Optional[float] = None,
+        end_s: Optional[float] = None,
+        ch_types: str = "eeg",
+    ) -> Any: ...
     def __init__(self, path: str) -> None: ...
     def __enter__(self) -> "Database": ...
     def __exit__(self, exc_type: Any = None, exc_value: Any = None, traceback: Any = None) -> bool: ...

@@ -11,7 +11,7 @@ use neuralsgbd_dsp::{
     channel_stats, re_reference_car, signal_window_starts, synthetic_channel, window_channel_stats,
     window_channel_stats_f32,
 };
-use neuralsgbd_storage::{read_wal, recover_wal, write_segment, RingBuffer, SegmentReader};
+use neuralsgbd_storage::{read_wal, recover_wal, write_segment, LiveHub, RingBuffer, SegmentReader};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -474,7 +474,7 @@ pub fn record_from_source(
 
     let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
     let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, 16, use_io_uring).context("abrir WAL")?;
-    let ring = RingBuffer::new(4096);
+    let ring = LiveHub::global().ring_for(session_id);
     let flush_samples = ((rate * flush_seconds as f64) as usize).max(1);
 
     let mut seg_reports: Vec<SegmentReport> = Vec::new();
@@ -1194,7 +1194,7 @@ pub struct TailFrame {
     pub mean_rms: f64,
 }
 
-fn summarize_tail_frame(f: &Frame) -> TailFrame {
+pub fn summarize_tail_frame(f: &Frame) -> TailFrame {
     let n = f.data.len().max(1) as f64;
     let rms = (f.data.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n).sqrt();
     TailFrame {
@@ -1205,6 +1205,29 @@ fn summarize_tail_frame(f: &Frame) -> TailFrame {
         n_samples: f.n_samples,
         mean_rms: rms,
     }
+}
+
+/// Publica um frame ao vivo diretamente no `LiveHub` (acordando assinantes
+/// WebSocket/SSE/Flight em < 1 ms) e persiste no WAL da sessão.
+pub fn ingest_live_frame(
+    db: &Path,
+    session_id: &str,
+    device_ts_ns: i64,
+    n_channels: u16,
+    n_samples: u16,
+    data: Vec<i16>,
+) -> Result<TailFrame> {
+    std::fs::create_dir_all(wal_dir(db))?;
+    let ring = LiveHub::global().ring_for(session_id);
+    let seq = ring.latest_seq().map(|s| s + 1).unwrap_or(0);
+    let ingest_ts = unix_now_ns();
+    let frame = Frame::new(seq, device_ts_ns, ingest_ts, n_channels, n_samples, data)?;
+    let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, 0, false).context("abrir WAL")?;
+    wal.append(&frame).context("WAL append live")?;
+    let summary = summarize_tail_frame(&frame);
+    ring.push(frame);
+    Ok(summary)
 }
 
 /// Últimos `frames` do WAL de uma sessão (acesso closed-loop aos quadros
@@ -1843,7 +1866,7 @@ impl SessionWriter {
         let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
         let wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, wal_sync_every_frames, false)
             .context("abrir WAL")?;
-        let ring = std::sync::Arc::new(RingBuffer::new(4096));
+        let ring = LiveHub::global().ring_for(session_id);
         let (tx, rx) = std::sync::mpsc::sync_channel::<FlushTask>(4);
         let db_bg = db.to_path_buf();
         let sess_bg = session_id.to_string();

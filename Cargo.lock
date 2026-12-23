@@ -835,6 +835,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2492,6 +2501,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lsl"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1853f0e53f4c3f03d0275a146de3cbf57462b0bb8f32fa822f024b17faf9dfa"
+dependencies = [
+ "lsl-sys",
+]
+
+[[package]]
+name = "lsl-sys"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "746a27be6e9798d1baa58033d391b62190e9f6def7fca082362942ae114bfda6"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
 name = "lz4_flex"
 version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2604,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2624,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-catalog"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2634,8 +2661,9 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-connectors"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "lsl",
  "neuralsgbd-core",
  "neuralsgbd-dsp",
  "serialport",
@@ -2643,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2651,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-datafusion"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arrow-flight",
@@ -2673,7 +2701,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-dsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neuralsgbd-core",
  "realfft",
@@ -2681,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "hnsw_rs",

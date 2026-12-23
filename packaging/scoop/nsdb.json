@@ -1,0 +1,20 @@
+{
+  "version": "0.3.0",
+  "description": "SGBD nativo para neurodados e BCI — motor HTAP multi-modal em Rust (tipo DuckDB)",
+  "homepage": "https://github.com/ailake-io/neural-sgbd",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/ailake-io/neural-sgbd/releases/download/v0.3.0/nsdb-windows-x86_64.exe#/nsdb.exe"
+    }
+  },
+  "bin": "nsdb.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/ailake-io/neural-sgbd/releases/download/v$version/nsdb-windows-x86_64.exe#/nsdb.exe"
+      }
+    }
+  }
+}
