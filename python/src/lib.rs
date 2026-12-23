@@ -743,6 +743,183 @@ impl PyDatabase {
             .map_err(err)?;
         to_py(py, &d)
     }
+
+    // ---------- Neuralink N1 + Blindsight + Multi-taxa + HNSW Cross-Subject ----------
+    #[pyo3(signature = (rig_id, channel_name, impedance_kohm=None, snr_db=None, status="active"))]
+    fn record_electrode_health(
+        &self,
+        py: Python<'_>,
+        rig_id: &str,
+        channel_name: &str,
+        impedance_kohm: Option<f64>,
+        snr_db: Option<f64>,
+        status: &str,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.record_electrode_health(rig_id, channel_name, impedance_kohm, snr_db, status).map_err(err)?)
+    }
+
+    #[pyo3(signature = (session_id, offset_s=0.0, temp_c=None, battery_pct=None, ble_packet_loss=None, charging_state="discharging"))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_telemetry(
+        &self,
+        py: Python<'_>,
+        session_id: &str,
+        offset_s: f64,
+        temp_c: Option<f64>,
+        battery_pct: Option<f64>,
+        ble_packet_loss: Option<f64>,
+        charging_state: &str,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.add_telemetry(session_id, offset_s, temp_c, battery_pct, ble_packet_loss, charging_state).map_err(err)?)
+    }
+
+    #[pyo3(signature = (rig_id, channel_name, azimuth_deg, elevation_deg, threshold_ua, size_deg=1.0, saturation_ua=None, color_hint="white", supersedes_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn calibrate_phosphene(
+        &self,
+        py: Python<'_>,
+        rig_id: &str,
+        channel_name: &str,
+        azimuth_deg: f64,
+        elevation_deg: f64,
+        threshold_ua: f64,
+        size_deg: f64,
+        saturation_ua: Option<f64>,
+        color_hint: &str,
+        supersedes_id: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let r = self
+            .db
+            .calibrate_phosphene(
+                rig_id, channel_name, azimuth_deg, elevation_deg, size_deg,
+                threshold_ua, saturation_ua, color_hint, supersedes_id.as_deref(),
+            )
+            .map_err(err)?;
+        to_py(py, &r)
+    }
+
+    #[pyo3(signature = (rig_id, as_of=None))]
+    fn phosphene_map(&self, py: Python<'_>, rig_id: &str, as_of: Option<String>) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.phosphene_map(rig_id, as_of.as_deref()).map_err(err)?)
+    }
+
+    #[pyo3(signature = (session_id, offset_s, task_type, stimulus_json="{}", response_json="{}", correct=None, reaction_time_ms=None, bps=None, phosphene_map_version=None, decoder_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_trial(
+        &self,
+        py: Python<'_>,
+        session_id: &str,
+        offset_s: f64,
+        task_type: &str,
+        stimulus_json: &str,
+        response_json: &str,
+        correct: Option<bool>,
+        reaction_time_ms: Option<f64>,
+        bps: Option<f64>,
+        phosphene_map_version: Option<i64>,
+        decoder_id: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let r = self
+            .db
+            .add_psychophysics_trial(
+                session_id, offset_s, task_type, stimulus_json, response_json,
+                correct, reaction_time_ms, bps, phosphene_map_version, decoder_id.as_deref(),
+            )
+            .map_err(err)?;
+        to_py(py, &r)
+    }
+
+    #[pyo3(signature = (session_id, name, modality, sample_rate_hz, n_channels, metadata_json="{}"))]
+    fn add_stream(
+        &self,
+        py: Python<'_>,
+        session_id: &str,
+        name: &str,
+        modality: &str,
+        sample_rate_hz: f64,
+        n_channels: usize,
+        metadata_json: &str,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.add_session_stream(session_id, name, modality, sample_rate_hz, n_channels, metadata_json).map_err(err)?)
+    }
+
+    /// Grava um segmento `.nss` (Neuralink Blindsight) a partir de uma lista JSON de `StimFrame`.
+    #[pyo3(signature = (session_id, seq, frames_json, phosphene_map_version=1, electrode_area_um2=177.0))]
+    fn write_stim_segment(
+        &self,
+        py: Python<'_>,
+        session_id: &str,
+        seq: u64,
+        frames_json: &str,
+        phosphene_map_version: i64,
+        electrode_area_um2: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let frames: Vec<neuralsgbd_storage::StimFrame> = serde_json::from_str(frames_json).map_err(err)?;
+        let r = self
+            .db
+            .write_stim_segment(session_id, seq, phosphene_map_version, electrode_area_um2, &frames)
+            .map_err(err)?;
+        to_py(py, &r)
+    }
+
+    /// Grava um segmento `.nse` (Neuralink N1 spike-only/snippets).
+    /// `channels` = lista de tuplas `(channel_idx, timestamps_ns, snippets_flat_i16, mean_snr)`.
+    #[pyo3(signature = (session_id, seq, start_device_ts_ns, end_device_ts_ns, snippet_len, channel_names, channels))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_spike_segment(
+        &self,
+        py: Python<'_>,
+        session_id: &str,
+        seq: u64,
+        start_device_ts_ns: i64,
+        end_device_ts_ns: i64,
+        snippet_len: usize,
+        channel_names: Vec<String>,
+        channels: Vec<(usize, Vec<i64>, Vec<i16>, f32)>,
+    ) -> PyResult<Py<PyAny>> {
+        let chs: Vec<neuralsgbd_storage::ChannelSpikes> = channels
+            .into_iter()
+            .map(|(channel_idx, timestamps_ns, snippets, mean_snr)| neuralsgbd_storage::ChannelSpikes {
+                channel_idx,
+                timestamps_ns,
+                snippets,
+                mean_snr,
+            })
+            .collect();
+        let r = self
+            .db
+            .write_spike_segment(
+                session_id, seq, start_device_ts_ns, end_device_ts_ns, snippet_len, &channel_names, &chs,
+            )
+            .map_err(err)?;
+        to_py(py, &r)
+    }
+
+    #[pyo3(signature = (ref_session, ref_segment_seq=0, ref_window_index=0, k=5))]
+    fn similar_cross_subject(
+        &self,
+        py: Python<'_>,
+        ref_session: &str,
+        ref_segment_seq: u64,
+        ref_window_index: usize,
+        k: usize,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.similar_cross_subject(ref_session, ref_segment_seq, ref_window_index, k).map_err(err)?)
+    }
+}
+
+/// Avalia segurança eletroquímica (Shannon k ≤ 1.85 + balanço de carga) de um pulso bifásico.
+#[pyfunction]
+#[pyo3(signature = (phase1_ua, phase1_us, phase2_ua, phase2_us, electrode_area_um2=177.0))]
+fn evaluate_stim_safety(
+    py: Python<'_>,
+    phase1_ua: f64,
+    phase1_us: f64,
+    phase2_ua: f64,
+    phase2_us: f64,
+    electrode_area_um2: f64,
+) -> PyResult<Py<PyAny>> {
+    to_py(py, &nsdb::service::evaluate_stim_safety(phase1_ua, phase1_us, phase2_ua, phase2_us, electrode_area_um2))
 }
 
 /// Abre (criando se necessário) um banco Neural-SGBD; suporta `with neuralsgbd.open(...) as db:`.
@@ -756,5 +933,6 @@ fn neuralsgbd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
     m.add_class::<PySessionWriter>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_stim_safety, m)?)?;
     Ok(())
 }

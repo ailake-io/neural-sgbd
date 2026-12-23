@@ -1,8 +1,59 @@
 //! Índice vetorial HNSW sobre sketches espectrais de janelas
-//! (embedding = bandpower[5] em log1p), p/ busca cross-window/sessão
-//! de padrões neurofisiológicos similares.
+//! (embedding = bandpower[5] em log1p), p/ busca cross-window e cross-subject
+//! com persistência em disco (`PersistedWindowIndex`).
 
 use hnsw_rs::prelude::{DistCosine, Hnsw};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedWindowEntry {
+    pub session_id: String,
+    pub subject_id: String,
+    pub segment_file: String,
+    pub segment_seq: u64,
+    pub window_index: usize,
+    pub start_sample: usize,
+    pub embedding: [f32; 5],
+}
+
+/// Índice cross-subject persistido em disco (embeddings + metadados; recarrega
+/// o grafo HNSW em memória em milissegundos sem descomprimir `.nsg`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedWindowIndex {
+    pub entries: Vec<PersistedWindowEntry>,
+}
+
+impl PersistedWindowIndex {
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        std::fs::write(p, bytes)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let bytes = std::fs::read(path.as_ref())?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    pub fn search(&self, query: &[f32; 5], k: usize) -> Vec<(&PersistedWindowEntry, f32)> {
+        if self.entries.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        let embs: Vec<[f32; 5]> = self.entries.iter().map(|e| e.embedding).collect();
+        let idx = WindowIndex::build(&embs);
+        idx.search(query, k)
+            .into_iter()
+            .filter_map(|(id, dist)| self.entries.get(id).map(|e| (e, dist)))
+            .collect()
+    }
+}
 
 /// Embedding de uma janela: log1p do bandpower por banda (delta..gamma).
 pub fn bandpower_embedding(bandpower: &[f64; 5]) -> [f32; 5] {

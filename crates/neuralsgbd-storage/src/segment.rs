@@ -47,12 +47,41 @@ pub fn delta_encode(samples: &[i16]) -> Vec<i16> {
         unsafe { delta_encode_avx2(samples, &mut out) };
         return out;
     }
-    let mut prev: i16 = 0;
-    for (i, &x) in samples.iter().enumerate() {
-        out[i] = x.wrapping_sub(prev);
-        prev = x;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON é obrigatório em aarch64.
+        unsafe { delta_encode_neon(samples, &mut out) };
+        return out;
     }
-    out
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut prev: i16 = 0;
+        for (i, &x) in samples.iter().enumerate() {
+            out[i] = x.wrapping_sub(prev);
+            prev = x;
+        }
+        out
+    }
+}
+
+/// Delta vetorizado em ARM NEON (8×i16 por instrução `vsubq_s16` — Apple Silicon / Jetson / RPi).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn delta_encode_neon(samples: &[i16], out: &mut [i16]) {
+    use std::arch::aarch64::*;
+    out[0] = samples[0];
+    let n = samples.len();
+    let mut i = 1usize;
+    while i + 8 <= n {
+        let cur = vld1q_s16(samples.as_ptr().add(i));
+        let prev = vld1q_s16(samples.as_ptr().add(i - 1));
+        vst1q_s16(out.as_mut_ptr().add(i), vsubq_s16(cur, prev));
+        i += 8;
+    }
+    while i < n {
+        out[i] = samples[i].wrapping_sub(samples[i - 1]);
+        i += 1;
+    }
 }
 
 /// Delta vetorizado: `out[i] = x[i] - x[i-1]` é um sub epi16 de loads deslocados

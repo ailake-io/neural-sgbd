@@ -1,6 +1,6 @@
 [package]
 name = "neuralsgbd-python"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Bindings Python (PyO3) do Neural-SGBD — API embutida tipo DuckDB"
@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.27", features = ["extension-module"] }
 nsdb = { package = "neuralsgbd", path = ".." }
 neuralsgbd-core = { path = "../crates/neuralsgbd-core" }
+neuralsgbd-storage = { path = "../crates/neuralsgbd-storage" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

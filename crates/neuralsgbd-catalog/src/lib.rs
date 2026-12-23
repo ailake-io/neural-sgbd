@@ -111,6 +111,96 @@ pub struct SegmentRow {
     pub file_name: String,
 }
 
+/// Saúde longitudinal de eletrodo/thread (Neuralink N1: impedância, SNR, retração).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElectrodeHealthRow {
+    pub health_id: String,
+    pub rig_id: String,
+    pub channel_name: String,
+    pub measured_at: String,
+    pub impedance_kohm: Option<f64>,
+    pub snr_db: Option<f64>,
+    /// `active` | `retracted` | `noisy` | `disabled`
+    pub status: String,
+}
+
+/// Telemetria do implante (temperatura °C, bateria, perda de pacotes BLE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceTelemetryRow {
+    pub telemetry_id: String,
+    pub session_id: String,
+    pub device_ts_ns: i64,
+    pub ingest_ts_ns: i64,
+    pub temp_c: Option<f64>,
+    pub battery_pct: Option<f64>,
+    pub ble_packet_loss: Option<f64>,
+    pub charging_state: String,
+}
+
+/// Mapa retinotópico de fosfenos em V1/V2 (Neuralink Blindsight) — append-only versionado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhospheneRow {
+    pub map_id: String,
+    pub rig_id: String,
+    pub channel_name: String,
+    pub azimuth_deg: f64,
+    pub elevation_deg: f64,
+    pub size_deg: f64,
+    pub threshold_ua: f64,
+    pub saturation_ua: Option<f64>,
+    pub color_hint: String,
+    pub version: i64,
+    pub supersedes_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Ensaio comportamental/psicofísico (N1 cursor BPS/Fitts; Blindsight 2AFC/Snellen/Landolt C).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsychophysicsTrialRow {
+    pub trial_id: String,
+    pub session_id: String,
+    pub device_ts_ns: i64,
+    pub ingest_ts_ns: i64,
+    pub task_type: String,
+    pub stimulus_json: String,
+    pub response_json: String,
+    pub correct: Option<bool>,
+    pub reaction_time_ms: Option<f64>,
+    pub bps: Option<f64>,
+    pub phosphene_map_version: Option<i64>,
+    pub decoder_id: Option<String>,
+}
+
+/// Stream multi-taxa dentro de uma sessão (ex.: LFP 1 kHz + spikes 20 kHz + câmera 60 Hz + eye-tracker 250 Hz).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamRow {
+    pub stream_id: String,
+    pub session_id: String,
+    pub name: String,
+    pub modality: String,
+    pub sample_rate_hz: f64,
+    pub n_channels: i64,
+    pub metadata_json: String,
+}
+
+/// Índice de segmentos binários de eventos (`.nse` spikes / `.nss` estimulação Blindsight).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventSegmentRow {
+    pub segment_id: String,
+    pub session_id: String,
+    /// `"nse"` (spikes/snippets) ou `"nss"` (padrões de estimulação)
+    pub kind: String,
+    pub path: String,
+    pub seq: i64,
+    pub start_device_ts_ns: i64,
+    pub end_device_ts_ns: i64,
+    pub item_count: i64,
+    pub max_shannon_k: Option<f64>,
+    pub any_unsafe: bool,
+    pub bytes_raw: i64,
+    pub bytes_compressed: i64,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS subjects (
     subject_id TEXT PRIMARY KEY,
@@ -218,14 +308,103 @@ CREATE TABLE IF NOT EXISTS segments (
     header_json        TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_seg_session ON segments(session_id, seq);
+CREATE TABLE IF NOT EXISTS electrode_health (
+    health_id      TEXT PRIMARY KEY,
+    rig_id         TEXT NOT NULL REFERENCES sensor_rigs(rig_id),
+    channel_name   TEXT NOT NULL,
+    measured_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    impedance_kohm REAL,
+    snr_db         REAL,
+    status         TEXT NOT NULL DEFAULT 'active'
+);
+CREATE INDEX IF NOT EXISTS idx_elec_health ON electrode_health(rig_id, channel_name, measured_at);
+CREATE TABLE IF NOT EXISTS device_telemetry (
+    telemetry_id    TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(session_id),
+    device_ts_ns    INTEGER NOT NULL,
+    ingest_ts_ns    INTEGER NOT NULL,
+    temp_c          REAL,
+    battery_pct     REAL,
+    ble_packet_loss REAL,
+    charging_state  TEXT NOT NULL DEFAULT 'discharging'
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_session ON device_telemetry(session_id, device_ts_ns);
+CREATE TABLE IF NOT EXISTS phosphene_map (
+    map_id         TEXT PRIMARY KEY,
+    rig_id         TEXT NOT NULL REFERENCES sensor_rigs(rig_id),
+    channel_name   TEXT NOT NULL,
+    azimuth_deg    REAL NOT NULL,
+    elevation_deg  REAL NOT NULL,
+    size_deg       REAL NOT NULL DEFAULT 1.0,
+    threshold_ua   REAL NOT NULL,
+    saturation_ua  REAL,
+    color_hint     TEXT NOT NULL DEFAULT 'white',
+    version        INTEGER NOT NULL DEFAULT 1,
+    supersedes_id  TEXT REFERENCES phosphene_map(map_id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_phosphene_rig ON phosphene_map(rig_id, channel_name, version);
+CREATE TRIGGER IF NOT EXISTS phosphene_map_no_update
+BEFORE UPDATE ON phosphene_map BEGIN SELECT RAISE(ABORT, 'phosphene_map é append-only'); END;
+CREATE TRIGGER IF NOT EXISTS phosphene_map_no_delete
+BEFORE DELETE ON phosphene_map BEGIN SELECT RAISE(ABORT, 'phosphene_map é append-only'); END;
+CREATE TABLE IF NOT EXISTS psychophysics_trials (
+    trial_id              TEXT PRIMARY KEY,
+    session_id            TEXT NOT NULL REFERENCES sessions(session_id),
+    device_ts_ns          INTEGER NOT NULL,
+    ingest_ts_ns          INTEGER NOT NULL,
+    task_type             TEXT NOT NULL,
+    stimulus_json         TEXT NOT NULL DEFAULT '{}',
+    response_json         TEXT NOT NULL DEFAULT '{}',
+    correct               INTEGER,
+    reaction_time_ms      REAL,
+    bps                   REAL,
+    phosphene_map_version INTEGER,
+    decoder_id            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trials_session ON psychophysics_trials(session_id, device_ts_ns);
+CREATE TABLE IF NOT EXISTS streams (
+    stream_id      TEXT PRIMARY KEY,
+    session_id     TEXT NOT NULL REFERENCES sessions(session_id),
+    name           TEXT NOT NULL,
+    modality       TEXT NOT NULL,
+    sample_rate_hz REAL NOT NULL,
+    n_channels     INTEGER NOT NULL,
+    metadata_json  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_streams_session ON streams(session_id, name);
+CREATE TABLE IF NOT EXISTS event_segments (
+    segment_id         TEXT PRIMARY KEY,
+    session_id         TEXT NOT NULL REFERENCES sessions(session_id),
+    kind               TEXT NOT NULL,
+    path               TEXT NOT NULL,
+    seq                INTEGER NOT NULL,
+    start_device_ts_ns INTEGER NOT NULL,
+    end_device_ts_ns   INTEGER NOT NULL,
+    item_count         INTEGER NOT NULL,
+    max_shannon_k      REAL,
+    any_unsafe         INTEGER NOT NULL DEFAULT 0,
+    bytes_raw          INTEGER NOT NULL,
+    bytes_compressed   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evseg_session ON event_segments(session_id, kind, seq);
 "#;
 
-/// Migrações aditivas idempotentes (bancos criados antes da coluna `area`).
+/// Migrações aditivas idempotentes (bancos criados antes das colunas de área/thread).
 fn migrate(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(electrodes)")?;
     let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
     if !cols.iter().any(|c| c == "area") {
         conn.execute("ALTER TABLE electrodes ADD COLUMN area TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !cols.iter().any(|c| c == "thread_id") {
+        conn.execute("ALTER TABLE electrodes ADD COLUMN thread_id INTEGER", [])?;
+    }
+    if !cols.iter().any(|c| c == "contact_idx") {
+        conn.execute("ALTER TABLE electrodes ADD COLUMN contact_idx INTEGER", [])?;
+    }
+    if !cols.iter().any(|c| c == "surface_area_um2") {
+        conn.execute("ALTER TABLE electrodes ADD COLUMN surface_area_um2 REAL NOT NULL DEFAULT 177.0", [])?;
     }
     Ok(())
 }
@@ -320,6 +499,231 @@ impl Catalog {
             params![rig_id, channel, x, y, z, ref_original, area],
         )?;
         Ok(())
+    }
+
+    /// Registra eletrodo de implante com hierarquia `thread_id`/`contact_idx` e
+    /// área geométrica do contato (`surface_area_um2`, padrão 177 µm² p/ N1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_implant_electrode(
+        &self,
+        rig_id: &str,
+        channel: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        area: &str,
+        thread_id: i64,
+        contact_idx: i64,
+        surface_area_um2: f64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO electrodes(rig_id,channel_name,x_m,y_m,z_m,ref_original,area,thread_id,contact_idx,surface_area_um2)
+             VALUES(?1,?2,?3,?4,?5,'implant-ref',?6,?7,?8,?9)",
+            params![rig_id, channel, x, y, z, area, thread_id, contact_idx, surface_area_um2],
+        )?;
+        Ok(())
+    }
+
+    // ---------- Neuralink N1 / Blindsight: saúde de eletrodo, telemetria, fosfenos, psicofísica, streams ----------
+    pub fn add_electrode_health(&self, h: &ElectrodeHealthRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO electrode_health(health_id,rig_id,channel_name,measured_at,impedance_kohm,snr_db,status)
+             VALUES(?1,?2,?3,COALESCE(NULLIF(?4,''), datetime('now')),?5,?6,?7)",
+            params![h.health_id, h.rig_id, h.channel_name, h.measured_at, h.impedance_kohm, h.snr_db, h.status],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_electrode_health(&self, rig_id: Option<&str>) -> Result<Vec<ElectrodeHealthRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT health_id,rig_id,channel_name,measured_at,impedance_kohm,snr_db,status
+             FROM electrode_health WHERE (?1 IS NULL OR rig_id=?1) ORDER BY measured_at, channel_name",
+        )?;
+        let rows = stmt.query_map(params![rig_id], |r| {
+            Ok(ElectrodeHealthRow {
+                health_id: r.get(0)?, rig_id: r.get(1)?, channel_name: r.get(2)?,
+                measured_at: r.get(3)?, impedance_kohm: r.get(4)?, snr_db: r.get(5)?, status: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_telemetry(&self, t: &DeviceTelemetryRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO device_telemetry(telemetry_id,session_id,device_ts_ns,ingest_ts_ns,temp_c,battery_pct,ble_packet_loss,charging_state)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![t.telemetry_id, t.session_id, t.device_ts_ns, t.ingest_ts_ns, t.temp_c, t.battery_pct, t.ble_packet_loss, t.charging_state],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_telemetry(&self, session_id: Option<&str>) -> Result<Vec<DeviceTelemetryRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT telemetry_id,session_id,device_ts_ns,ingest_ts_ns,temp_c,battery_pct,ble_packet_loss,charging_state
+             FROM device_telemetry WHERE (?1 IS NULL OR session_id=?1) ORDER BY device_ts_ns",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(DeviceTelemetryRow {
+                telemetry_id: r.get(0)?, session_id: r.get(1)?, device_ts_ns: r.get(2)?,
+                ingest_ts_ns: r.get(3)?, temp_c: r.get(4)?, battery_pct: r.get(5)?,
+                ble_packet_loss: r.get(6)?, charging_state: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Insere calibração de fosfeno (append-only versionada com `supersedes_id`).
+    pub fn add_phosphene(&self, p: &PhospheneRow) -> Result<i64> {
+        let version = match &p.supersedes_id {
+            None => 1,
+            Some(prev) => {
+                let pv: i64 = self.conn.query_row(
+                    "SELECT version FROM phosphene_map WHERE map_id=?1",
+                    params![prev],
+                    |r| r.get(0),
+                ).map_err(|_| CatalogError::NotFound(format!("phosphene {prev}")))?;
+                pv + 1
+            }
+        };
+        self.conn.execute(
+            "INSERT INTO phosphene_map(map_id,rig_id,channel_name,azimuth_deg,elevation_deg,size_deg,threshold_ua,saturation_ua,color_hint,version,supersedes_id,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,COALESCE(NULLIF(?12,''), datetime('now')))",
+            params![
+                p.map_id, p.rig_id, p.channel_name, p.azimuth_deg, p.elevation_deg, p.size_deg,
+                p.threshold_ua, p.saturation_ua, p.color_hint, version, p.supersedes_id, p.created_at
+            ],
+        )?;
+        Ok(version)
+    }
+
+    pub fn list_phosphene_map(&self, rig_id: Option<&str>) -> Result<Vec<PhospheneRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT map_id,rig_id,channel_name,azimuth_deg,elevation_deg,size_deg,threshold_ua,saturation_ua,color_hint,version,supersedes_id,created_at
+             FROM phosphene_map WHERE (?1 IS NULL OR rig_id=?1) ORDER BY channel_name, version",
+        )?;
+        let rows = stmt.query_map(params![rig_id], |r| {
+            Ok(PhospheneRow {
+                map_id: r.get(0)?, rig_id: r.get(1)?, channel_name: r.get(2)?,
+                azimuth_deg: r.get(3)?, elevation_deg: r.get(4)?, size_deg: r.get(5)?,
+                threshold_ua: r.get(6)?, saturation_ua: r.get(7)?, color_hint: r.get(8)?,
+                version: r.get(9)?, supersedes_id: r.get(10)?, created_at: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Mapa retinotópico vigente em `as_of` (última versão por canal até `created_at <= as_of`).
+    pub fn list_phosphene_map_as_of(&self, rig_id: &str, as_of: &str) -> Result<Vec<PhospheneRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT map_id,rig_id,channel_name,azimuth_deg,elevation_deg,size_deg,threshold_ua,saturation_ua,color_hint,version,supersedes_id,created_at
+             FROM phosphene_map WHERE rig_id=?1 AND created_at<=?2 ORDER BY channel_name, version",
+        )?;
+        let rows = stmt.query_map(params![rig_id, as_of], |r| {
+            Ok(PhospheneRow {
+                map_id: r.get(0)?, rig_id: r.get(1)?, channel_name: r.get(2)?,
+                azimuth_deg: r.get(3)?, elevation_deg: r.get(4)?, size_deg: r.get(5)?,
+                threshold_ua: r.get(6)?, saturation_ua: r.get(7)?, color_hint: r.get(8)?,
+                version: r.get(9)?, supersedes_id: r.get(10)?, created_at: r.get(11)?,
+            })
+        })?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut latest: std::collections::BTreeMap<String, PhospheneRow> = std::collections::BTreeMap::new();
+        for row in rows {
+            match latest.get(&row.channel_name) {
+                Some(cur) if cur.version >= row.version => {}
+                _ => { latest.insert(row.channel_name.clone(), row); }
+            }
+        }
+        Ok(latest.into_values().collect())
+    }
+
+    pub fn add_psychophysics_trial(&self, t: &PsychophysicsTrialRow) -> Result<()> {
+        let corr = t.correct.map(|b| if b { 1i64 } else { 0i64 });
+        self.conn.execute(
+            "INSERT INTO psychophysics_trials(trial_id,session_id,device_ts_ns,ingest_ts_ns,task_type,stimulus_json,response_json,correct,reaction_time_ms,bps,phosphene_map_version,decoder_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                t.trial_id, t.session_id, t.device_ts_ns, t.ingest_ts_ns, t.task_type,
+                t.stimulus_json, t.response_json, corr, t.reaction_time_ms, t.bps,
+                t.phosphene_map_version, t.decoder_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_psychophysics_trials(&self, session_id: Option<&str>) -> Result<Vec<PsychophysicsTrialRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT trial_id,session_id,device_ts_ns,ingest_ts_ns,task_type,stimulus_json,response_json,correct,reaction_time_ms,bps,phosphene_map_version,decoder_id
+             FROM psychophysics_trials WHERE (?1 IS NULL OR session_id=?1) ORDER BY device_ts_ns",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let corr: Option<i64> = r.get(7)?;
+            Ok(PsychophysicsTrialRow {
+                trial_id: r.get(0)?, session_id: r.get(1)?, device_ts_ns: r.get(2)?,
+                ingest_ts_ns: r.get(3)?, task_type: r.get(4)?, stimulus_json: r.get(5)?,
+                response_json: r.get(6)?, correct: corr.map(|v| v != 0),
+                reaction_time_ms: r.get(8)?, bps: r.get(9)?,
+                phosphene_map_version: r.get(10)?, decoder_id: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_stream(&self, s: &StreamRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO streams(stream_id,session_id,name,modality,sample_rate_hz,n_channels,metadata_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![s.stream_id, s.session_id, s.name, s.modality, s.sample_rate_hz, s.n_channels, s.metadata_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_streams(&self, session_id: Option<&str>) -> Result<Vec<StreamRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT stream_id,session_id,name,modality,sample_rate_hz,n_channels,metadata_json
+             FROM streams WHERE (?1 IS NULL OR session_id=?1) ORDER BY session_id, name",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(StreamRow {
+                stream_id: r.get(0)?, session_id: r.get(1)?, name: r.get(2)?,
+                modality: r.get(3)?, sample_rate_hz: r.get(4)?, n_channels: r.get(5)?,
+                metadata_json: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn record_event_segment(&self, e: &EventSegmentRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO event_segments(segment_id,session_id,kind,path,seq,start_device_ts_ns,end_device_ts_ns,item_count,max_shannon_k,any_unsafe,bytes_raw,bytes_compressed)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                e.segment_id, e.session_id, e.kind, e.path, e.seq,
+                e.start_device_ts_ns, e.end_device_ts_ns, e.item_count,
+                e.max_shannon_k, if e.any_unsafe { 1i64 } else { 0i64 },
+                e.bytes_raw, e.bytes_compressed
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_event_segments(&self, session_id: Option<&str>, kind: Option<&str>) -> Result<Vec<EventSegmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT segment_id,session_id,kind,path,seq,start_device_ts_ns,end_device_ts_ns,item_count,max_shannon_k,any_unsafe,bytes_raw,bytes_compressed
+             FROM event_segments
+             WHERE (?1 IS NULL OR session_id=?1) AND (?2 IS NULL OR kind=?2)
+             ORDER BY session_id, kind, seq",
+        )?;
+        let rows = stmt.query_map(params![session_id, kind], |r| {
+            let unsafe_i: i64 = r.get(9)?;
+            Ok(EventSegmentRow {
+                segment_id: r.get(0)?, session_id: r.get(1)?, kind: r.get(2)?,
+                path: r.get(3)?, seq: r.get(4)?, start_device_ts_ns: r.get(5)?,
+                end_device_ts_ns: r.get(6)?, item_count: r.get(7)?,
+                max_shannon_k: r.get(8)?, any_unsafe: unsafe_i != 0,
+                bytes_raw: r.get(10)?, bytes_compressed: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Insere/atualiza eletrodos em transação única (evita N commits no SQLite).
@@ -848,5 +1252,74 @@ mod tests {
         let anns = c.list_annotations("sess99").unwrap();
         assert_eq!(anns.len(), 2);
         assert_eq!(anns[1].version, 2);
+    }
+
+    #[test]
+    fn neuralink_n1_e_blindsight_catalogo() {
+        let c = setup();
+        c.add_implant_electrode("rig1", "T01-E01", 0.01, 0.02, 0.03, "M1", 1, 1, 177.0).unwrap();
+        c.add_electrode_health(&ElectrodeHealthRow {
+            health_id: "h1".into(), rig_id: "rig1".into(), channel_name: "T01-E01".into(),
+            measured_at: "2026-02-01 10:00:00".into(), impedance_kohm: Some(420.0), snr_db: Some(12.5),
+            status: "active".into(),
+        }).unwrap();
+        c.add_electrode_health(&ElectrodeHealthRow {
+            health_id: "h2".into(), rig_id: "rig1".into(), channel_name: "T01-E01".into(),
+            measured_at: "2026-03-01 10:00:00".into(), impedance_kohm: Some(1850.0), snr_db: Some(1.1),
+            status: "retracted".into(),
+        }).unwrap();
+        assert_eq!(c.list_electrode_health(Some("rig1")).unwrap().len(), 2);
+
+        c.add_telemetry(&DeviceTelemetryRow {
+            telemetry_id: "tel1".into(), session_id: "sess1".into(), device_ts_ns: 1000,
+            ingest_ts_ns: 1050, temp_c: Some(37.4), battery_pct: Some(88.0),
+            ble_packet_loss: Some(0.002), charging_state: "discharging".into(),
+        }).unwrap();
+        assert_eq!(c.list_telemetry(Some("sess1")).unwrap().len(), 1);
+
+        // Blindsight phosphene_map append-only + AS OF + triggers
+        let v1 = c.add_phosphene(&PhospheneRow {
+            map_id: "ph1".into(), rig_id: "rig1".into(), channel_name: "V1-01".into(),
+            azimuth_deg: 2.5, elevation_deg: -1.0, size_deg: 0.8, threshold_ua: 18.0,
+            saturation_ua: Some(60.0), color_hint: "white".into(), version: 0,
+            supersedes_id: None, created_at: "2026-02-01 10:00:00".into(),
+        }).unwrap();
+        let v2 = c.add_phosphene(&PhospheneRow {
+            map_id: "ph2".into(), rig_id: "rig1".into(), channel_name: "V1-01".into(),
+            azimuth_deg: 2.6, elevation_deg: -1.0, size_deg: 0.9, threshold_ua: 22.0,
+            saturation_ua: Some(65.0), color_hint: "white".into(), version: 0,
+            supersedes_id: Some("ph1".into()), created_at: "2026-03-01 10:00:00".into(),
+        }).unwrap();
+        assert_eq!((v1, v2), (1, 2));
+        assert!(c.conn.execute("UPDATE phosphene_map SET threshold_ua=99", []).is_err());
+        assert!(c.conn.execute("DELETE FROM phosphene_map", []).is_err());
+        let early = c.list_phosphene_map_as_of("rig1", "2026-02-15 00:00:00").unwrap();
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].threshold_ua, 18.0);
+        let late = c.list_phosphene_map_as_of("rig1", "2026-04-01 00:00:00").unwrap();
+        assert_eq!(late[0].threshold_ua, 22.0);
+
+        c.add_psychophysics_trial(&PsychophysicsTrialRow {
+            trial_id: "tr1".into(), session_id: "sess1".into(), device_ts_ns: 5000,
+            ingest_ts_ns: 5010, task_type: "2afc_orientation".into(),
+            stimulus_json: r#"{"angle_deg":45}"#.into(), response_json: r#"{"choice":45}"#.into(),
+            correct: Some(true), reaction_time_ms: Some(420.0), bps: Some(7.8),
+            phosphene_map_version: Some(2), decoder_id: None,
+        }).unwrap();
+        assert_eq!(c.list_psychophysics_trials(Some("sess1")).unwrap().len(), 1);
+
+        c.add_stream(&StreamRow {
+            stream_id: "st1".into(), session_id: "sess1".into(), name: "camera_rgbd".into(),
+            modality: "video".into(), sample_rate_hz: 60.0, n_channels: 4, metadata_json: "{}".into(),
+        }).unwrap();
+        assert_eq!(c.list_streams(Some("sess1")).unwrap().len(), 1);
+
+        c.record_event_segment(&EventSegmentRow {
+            segment_id: "nss-sess1-0".into(), session_id: "sess1".into(), kind: "nss".into(),
+            path: "segments/sess1_000000.nss".into(), seq: 0, start_device_ts_ns: 0,
+            end_device_ts_ns: 1000, item_count: 60, max_shannon_k: Some(1.12), any_unsafe: false,
+            bytes_raw: 4000, bytes_compressed: 900,
+        }).unwrap();
+        assert_eq!(c.list_event_segments(Some("sess1"), Some("nss")).unwrap().len(), 1);
     }
 }

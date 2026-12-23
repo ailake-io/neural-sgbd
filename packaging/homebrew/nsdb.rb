@@ -1,7 +1,7 @@
 class Nsdb < Formula
   desc "SGBD nativo para neurodados e BCI — motor HTAP multi-modal em Rust (tipo DuckDB)"
   homepage "https://github.com/ailake-io/neural-sgbd"
-  version "0.3.0"
+  version "0.4.0"
   license "MIT"
 
   on_macos do

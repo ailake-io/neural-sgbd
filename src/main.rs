@@ -250,6 +250,81 @@ enum Cmd {
         #[arg(long, default_value_t = 0)] window_index: usize,
         #[arg(long, default_value_t = 5)] k: usize,
     },
+    /// Busca HNSW persistida cross-subject (todas as sessões e sujeitos do banco)
+    SimilarAll {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 0)] segment_seq: u64,
+        #[arg(long, default_value_t = 0)] window_index: usize,
+        #[arg(long, default_value_t = 5)] k: usize,
+    },
+    /// Registra saúde longitudinal de eletrodo/thread (Neuralink N1: impedância, SNR, retração)
+    ElectrodeHealth {
+        #[arg(long)] rig: String,
+        #[arg(long)] channel: String,
+        #[arg(long)] impedance_kohm: Option<f64>,
+        #[arg(long)] snr_db: Option<f64>,
+        #[arg(long, default_value = "active")] status: String,
+    },
+    /// Registra telemetria do implante (temperatura °C, bateria, perda de pacotes BLE)
+    Telemetry {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 0.0)] at_seconds: f64,
+        #[arg(long)] temp_c: Option<f64>,
+        #[arg(long)] battery_pct: Option<f64>,
+        #[arg(long)] ble_loss: Option<f64>,
+        #[arg(long, default_value = "discharging")] charging: String,
+    },
+    /// Calibra um fosfeno no mapa retinotópico V1/V2 (Neuralink Blindsight, append-only versionado)
+    PhospheneCalibrate {
+        #[arg(long)] rig: String,
+        #[arg(long)] channel: String,
+        #[arg(long, allow_hyphen_values = true)] azimuth: f64,
+        #[arg(long, allow_hyphen_values = true)] elevation: f64,
+        #[arg(long, default_value_t = 1.0)] size: f64,
+        #[arg(long)] threshold_ua: f64,
+        #[arg(long)] saturation_ua: Option<f64>,
+        #[arg(long, default_value = "white")] color: String,
+        #[arg(long)] supersedes: Option<String>,
+    },
+    /// Consulta o mapa de fosfenos (com suporte temporal `--as-of`)
+    PhospheneMap {
+        #[arg(long)] rig: String,
+        #[arg(long)] as_of: Option<String>,
+    },
+    /// Registra ensaio comportamental/psicofísico (N1 BPS/Fitts; Blindsight 2AFC/Landolt C)
+    TrialAdd {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 0.0)] at_seconds: f64,
+        #[arg(long)] task: String,
+        #[arg(long, default_value = "{}")] stimulus: String,
+        #[arg(long, default_value = "{}")] response: String,
+        #[arg(long)] correct: Option<bool>,
+        #[arg(long)] rt_ms: Option<f64>,
+        #[arg(long)] bps: Option<f64>,
+        #[arg(long)] map_version: Option<i64>,
+        #[arg(long)] decoder: Option<String>,
+    },
+    /// Lista ensaios psicofísicos/motores de uma sessão
+    TrialList {
+        #[arg(long)] session: String,
+    },
+    /// Registra um stream multi-taxa dentro de uma sessão (LFP, spikes, câmera, eye-tracker)
+    StreamAdd {
+        #[arg(long)] session: String,
+        #[arg(long)] name: String,
+        #[arg(long)] modality: String,
+        #[arg(long)] rate: f64,
+        #[arg(long)] channels: usize,
+        #[arg(long, default_value = "{}")] metadata: String,
+    },
+    /// Audita segurança eletroquímica de pulso bifásico (critério de Shannon k<=1.85 + balanço de carga)
+    StimCheck {
+        #[arg(long, allow_hyphen_values = true)] phase1_ua: f64,
+        #[arg(long)] phase1_us: f64,
+        #[arg(long, allow_hyphen_values = true)] phase2_ua: f64,
+        #[arg(long)] phase2_us: f64,
+        #[arg(long, default_value_t = 177.0)] area_um2: f64,
+    },
     /// Placement por shard: move segmentos p/ o nó dono de cada shard ('local' ou URL por shard, separados por vírgula)
     ReplicateSharded {
         #[arg(long)] session: String,
@@ -838,12 +913,99 @@ fn main() -> Result<()> {
         }
         Cmd::Similar { session, segment_seq, window_index, k } => {
             let hits = service::similar_windows(&db, &session, segment_seq, window_index, k)?;
-            if hits.is_empty() {
-                println!("(nenhuma janela similar além da referência)");
+            if format == OutputFormat::Json {
+                print_json(&hits);
+            } else {
+                if hits.is_empty() {
+                    println!("(nenhuma janela similar além da referência)");
+                }
+                for h in hits {
+                    println!("seg#{} janela {} · amostra {} · distância {:.4} · {}",
+                        h.segment_seq, h.window_index, h.start_sample, h.distance, h.segment_file);
+                }
             }
-            for h in hits {
-                println!("seg#{} janela {} · amostra {} · distância {:.4} · {}",
-                    h.segment_seq, h.window_index, h.start_sample, h.distance, h.segment_file);
+        }
+        Cmd::SimilarAll { session, segment_seq, window_index, k } => {
+            let hits = service::similar_cross_subject(&db, &session, segment_seq, window_index, k)?;
+            if format == OutputFormat::Json {
+                print_json(&hits);
+            } else {
+                if hits.is_empty() {
+                    println!("(nenhuma janela similar cross-subject encontrada)");
+                }
+                for h in hits {
+                    println!("{} [{}] seg#{} janela {} · distância {:.4}",
+                        h.session_id, h.subject_id, h.segment_seq, h.window_index, h.distance);
+                }
+            }
+        }
+        Cmd::ElectrodeHealth { rig, channel, impedance_kohm, snr_db, status } => {
+            let r = service::record_electrode_health(&db, &rig, &channel, impedance_kohm, snr_db, &status)?;
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!("saúde {} · {}/{} · status={} · Z={:?}kΩ · SNR={:?}dB",
+                    r.health_id, r.rig_id, r.channel_name, r.status, r.impedance_kohm, r.snr_db);
+            }
+        }
+        Cmd::Telemetry { session, at_seconds, temp_c, battery_pct, ble_loss, charging } => {
+            let r = service::add_telemetry(&db, &session, at_seconds, temp_c, battery_pct, ble_loss, &charging)?;
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!("telemetria {} · t={}s · {:?}°C · bat={:?}% · loss={:?}",
+                    r.telemetry_id, at_seconds, r.temp_c, r.battery_pct, r.ble_packet_loss);
+            }
+        }
+        Cmd::PhospheneCalibrate { rig, channel, azimuth, elevation, size, threshold_ua, saturation_ua, color, supersedes } => {
+            let r = service::calibrate_phosphene(
+                &db, &rig, &channel, azimuth, elevation, size, threshold_ua, saturation_ua, &color, supersedes.as_deref(),
+            )?;
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!("fosfeno {} v{} · {}/{} · ({:.1}°, {:.1}°) Ø{:.1}° · limiar {:.1}µA",
+                    r.map_id, r.version, r.rig_id, r.channel_name, r.azimuth_deg, r.elevation_deg, r.size_deg, r.threshold_ua);
+            }
+        }
+        Cmd::PhospheneMap { rig, as_of } => {
+            let cat = Catalog::open(&db)?;
+            let rows = match &as_of {
+                Some(ts) => cat.list_phosphene_map_as_of(&rig, ts)?,
+                None => cat.list_phosphene_map(Some(&rig))?,
+            };
+            if format == OutputFormat::Json { print_json(&rows); } else {
+                for r in rows {
+                    println!("v{} {} · ({:+.1}°, {:+.1}°) Ø{:.1}° · limiar {:.1}µA · {}",
+                        r.version, r.channel_name, r.azimuth_deg, r.elevation_deg, r.size_deg, r.threshold_ua, r.color_hint);
+                }
+            }
+        }
+        Cmd::TrialAdd { session, at_seconds, task, stimulus, response, correct, rt_ms, bps, map_version, decoder } => {
+            let r = service::add_psychophysics_trial(
+                &db, &session, at_seconds, &task, &stimulus, &response, correct, rt_ms, bps, map_version, decoder.as_deref(),
+            )?;
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!("trial {} · {} · correct={:?} · rt={:?}ms · bps={:?} · map_v={:?}",
+                    r.trial_id, r.task_type, r.correct, r.reaction_time_ms, r.bps, r.phosphene_map_version);
+            }
+        }
+        Cmd::TrialList { session } => {
+            let rows = Catalog::open(&db)?.list_psychophysics_trials(Some(&session))?;
+            if format == OutputFormat::Json { print_json(&rows); } else {
+                for r in rows {
+                    println!("{} · {} · correct={:?} · rt={:?}ms · bps={:?} · map_v={:?}",
+                        r.trial_id, r.task_type, r.correct, r.reaction_time_ms, r.bps, r.phosphene_map_version);
+                }
+            }
+        }
+        Cmd::StreamAdd { session, name, modality, rate, channels, metadata } => {
+            let r = service::add_session_stream(&db, &session, &name, &modality, rate, channels, &metadata)?;
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!("stream {} · {} ({}) · {}ch @ {}Hz", r.stream_id, r.name, r.modality, r.n_channels, r.sample_rate_hz);
+            }
+        }
+        Cmd::StimCheck { phase1_ua, phase1_us, phase2_ua, phase2_us, area_um2 } => {
+            let r = service::evaluate_stim_safety(phase1_ua, phase1_us, phase2_ua, phase2_us, area_um2);
+            if format == OutputFormat::Json { print_json(&r); } else {
+                println!(
+                    "Shannon k={:.3} (limite ≤1.85) · Q1={:.3} nC · net={:.3} nC · D={:.1} µC/cm² · balanceado={} · SEGURO={}",
+                    r.shannon_k, r.charge_phase1_nc, r.net_charge_nc, r.charge_density_uc_cm2, r.charge_balanced, r.safe_shannon
+                );
             }
         }
         Cmd::ReplicateSharded { session, shard_peers } => {

@@ -851,6 +851,144 @@ fn catalog_tables(db: &PathBuf) -> DFResult<Vec<(&'static str, MemTable)>> {
             ],
         )?,
     ));
+
+    let health = cat.list_electrode_health(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "electrode_health",
+        memtable(
+            Schema::new(vec![
+                field("rig_id", DataType::Utf8),
+                field("channel_name", DataType::Utf8),
+                field("measured_at", DataType::Utf8),
+                field("impedance_kohm", DataType::Float64),
+                field("snr_db", DataType::Float64),
+                field("status", DataType::Utf8),
+            ]),
+            vec![
+                Arc::new(StringArray::from(health.iter().map(|h| h.rig_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(health.iter().map(|h| h.channel_name.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(health.iter().map(|h| h.measured_at.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(health.iter().map(|h| h.impedance_kohm.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(health.iter().map(|h| h.snr_db.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(health.iter().map(|h| h.status.clone()).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let telem = cat.list_telemetry(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "device_telemetry",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("device_ts_ns", DataType::Int64),
+                field("temp_c", DataType::Float64),
+                field("battery_pct", DataType::Float64),
+                field("ble_packet_loss", DataType::Float64),
+                field("charging_state", DataType::Utf8),
+            ]),
+            vec![
+                Arc::new(StringArray::from(telem.iter().map(|t| t.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(telem.iter().map(|t| t.device_ts_ns).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(telem.iter().map(|t| t.temp_c.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(telem.iter().map(|t| t.battery_pct.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(telem.iter().map(|t| t.ble_packet_loss.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(telem.iter().map(|t| t.charging_state.clone()).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let phos = cat.list_phosphene_map(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "phosphene_map",
+        memtable(
+            Schema::new(vec![
+                field("rig_id", DataType::Utf8),
+                field("channel_name", DataType::Utf8),
+                field("azimuth_deg", DataType::Float64),
+                field("elevation_deg", DataType::Float64),
+                field("size_deg", DataType::Float64),
+                field("threshold_ua", DataType::Float64),
+                field("version", DataType::Int64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(phos.iter().map(|p| p.rig_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(phos.iter().map(|p| p.channel_name.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(phos.iter().map(|p| p.azimuth_deg).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(phos.iter().map(|p| p.elevation_deg).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(phos.iter().map(|p| p.size_deg).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(phos.iter().map(|p| p.threshold_ua).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(phos.iter().map(|p| p.version).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let trials = cat.list_psychophysics_trials(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "psychophysics_trials",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("task_type", DataType::Utf8),
+                field("correct", DataType::Int64),
+                field("reaction_time_ms", DataType::Float64),
+                field("bps", DataType::Float64),
+                field("phosphene_map_version", DataType::Int64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(trials.iter().map(|t| t.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(trials.iter().map(|t| t.task_type.clone()).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(trials.iter().map(|t| t.correct.map(|b| if b { 1 } else { 0 }).unwrap_or(-1)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(trials.iter().map(|t| t.reaction_time_ms.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(trials.iter().map(|t| t.bps.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(trials.iter().map(|t| t.phosphene_map_version.unwrap_or(0)).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let streams = cat.list_streams(None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "streams",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("name", DataType::Utf8),
+                field("modality", DataType::Utf8),
+                field("sample_rate_hz", DataType::Float64),
+                field("n_channels", DataType::Int64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(streams.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(streams.iter().map(|s| s.name.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(streams.iter().map(|s| s.modality.clone()).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(streams.iter().map(|s| s.sample_rate_hz).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(streams.iter().map(|s| s.n_channels).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
+
+    let evs = cat.list_event_segments(None, None).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    out.push((
+        "event_segments",
+        memtable(
+            Schema::new(vec![
+                field("session_id", DataType::Utf8),
+                field("kind", DataType::Utf8),
+                field("seq", DataType::Int64),
+                field("item_count", DataType::Int64),
+                field("max_shannon_k", DataType::Float64),
+                field("any_unsafe", DataType::Int64),
+            ]),
+            vec![
+                Arc::new(StringArray::from(evs.iter().map(|e| e.session_id.clone()).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(evs.iter().map(|e| e.kind.clone()).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(evs.iter().map(|e| e.seq).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(evs.iter().map(|e| e.item_count).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(evs.iter().map(|e| e.max_shannon_k.unwrap_or(f64::NAN)).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(evs.iter().map(|e| if e.any_unsafe { 1 } else { 0 }).collect::<Vec<_>>())),
+            ],
+        )?,
+    ));
     Ok(out)
 }
 
@@ -1430,8 +1568,10 @@ fn utf8_batch(schema: &SchemaRef, rows: Vec<Vec<String>>) -> RecordBatch {
 
 const NSDB_CATALOG: &str = "nsdb";
 const NSDB_SCHEMA: &str = "public";
-const NSDB_TABLES: [&str; 9] = [
-    "subjects", "sessions", "assessments", "segments", "signal", "signal_windows", "units", "stimulation_pulses", "decoders",
+const NSDB_TABLES: [&str; 15] = [
+    "subjects", "sessions", "assessments", "segments", "signal", "signal_windows",
+    "units", "stimulation_pulses", "decoders",
+    "electrode_health", "device_telemetry", "phosphene_map", "psychophysics_trials", "streams", "event_segments",
 ];
 
 fn live_subscribe_schema() -> SchemaRef {

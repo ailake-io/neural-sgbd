@@ -17,6 +17,120 @@ pub const BANDS_HZ: [(f64, f64); 5] =
 
 const CLIPPING_THRESHOLD: i32 = 32760;
 
+/// Avaliação de segurança eletroquímica de um pulso bifásico cortical
+/// (critério de Shannon `k = log10(D) + log10(Q) <= 1.85` e balanço de carga
+/// para estimulação intracortical — ICMS / Neuralink Blindsight).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StimSafetyReport {
+    /// Carga da fase primária em nanoCoulombs (nC).
+    pub charge_phase1_nc: f64,
+    /// Carga líquida residual `(I1*t1 + I2*t2)` em nC (0 = perfeitamente balanceado).
+    pub net_charge_nc: f64,
+    /// Densidade de carga por fase em µC/cm².
+    pub charge_density_uc_cm2: f64,
+    /// Parâmetro `k` de Shannon: `log10(D [µC/cm²]) + log10(Q [µC])`.
+    /// Limite clássico de segurança cortical (McCreery/Shannon 1992): `k <= 1.85`.
+    pub shannon_k: f64,
+    /// `true` se `|net_charge| <= 5%` da carga da fase primária.
+    pub charge_balanced: bool,
+    /// `true` se balanceado E `shannon_k <= 1.85`.
+    pub safe_shannon: bool,
+}
+
+/// Avalia segurança eletroquímica de um pulso bifásico (ex.: catódico `phase1_ua < 0`
+/// seguido de anódico `phase2_ua > 0`, durações em µs, área do contato em µm²).
+pub fn evaluate_biphasic_pulse(
+    phase1_ua: f64,
+    phase1_us: f64,
+    phase2_ua: f64,
+    phase2_us: f64,
+    electrode_area_um2: f64,
+) -> StimSafetyReport {
+    let q1_nc = phase1_ua.abs() * phase1_us.max(0.0) * 1e-3;
+    let net_nc = (phase1_ua * phase1_us.max(0.0) + phase2_ua * phase2_us.max(0.0)) * 1e-3;
+    let charge_balanced = if q1_nc <= 1e-12 {
+        true
+    } else {
+        net_nc.abs() <= q1_nc * 0.05
+    };
+    let q_uc = q1_nc * 1e-3;
+    let area_cm2 = (electrode_area_um2.max(1.0)) * 1e-8;
+    let density = q_uc / area_cm2;
+    let shannon_k = if q_uc > 0.0 && density > 0.0 {
+        density.log10() + q_uc.log10()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let safe_shannon = charge_balanced && shannon_k <= 1.85;
+    StimSafetyReport {
+        charge_phase1_nc: q1_nc,
+        net_charge_nc: net_nc,
+        charge_density_uc_cm2: density,
+        shannon_k,
+        charge_balanced,
+        safe_shannon,
+    }
+}
+
+/// Supressão de artefato de estimulação (*blanking* com interpolação linear)
+/// sobre um canal `f32`: substitui `[onset - pre, onset + post)` pela reta
+/// ligando as bordas limpas (essencial para leitura neural pós-pulso em BMBI/Blindsight).
+pub fn blank_stimulation_artifact(
+    samples: &mut [f32],
+    pulse_indices: &[usize],
+    pre_samples: usize,
+    post_samples: usize,
+) {
+    let n = samples.len();
+    if n == 0 {
+        return;
+    }
+    for &idx in pulse_indices {
+        let start = idx.saturating_sub(pre_samples).min(n);
+        let end = idx.saturating_add(post_samples).min(n);
+        if start >= end {
+            continue;
+        }
+        let left = if start > 0 { samples[start - 1] } else if end < n { samples[end] } else { 0.0 };
+        let right = if end < n { samples[end] } else { left };
+        let span = (end - start + 1) as f32;
+        for (k, slot) in samples[start..end].iter_mut().enumerate() {
+            let t = (k + 1) as f32 / span;
+            *slot = left + (right - left) * t;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sums_neon(samples: &[i16]) -> (f64, f64) {
+    use std::arch::aarch64::*;
+    let mut acc_s = vdupq_n_f64(0.0);
+    let mut acc_q = vdupq_n_f64(0.0);
+    let n = samples.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v16 = vld1_s16(samples.as_ptr().add(i));
+        let v32 = vmovl_s16(v16);
+        let lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(v32)));
+        let hi = vcvtq_f64_s64(vmovl_s32(vget_high_s32(v32)));
+        acc_s = vaddq_f64(acc_s, lo);
+        acc_s = vaddq_f64(acc_s, hi);
+        acc_q = vfmaq_f64(acc_q, lo, lo);
+        acc_q = vfmaq_f64(acc_q, hi, hi);
+        i += 4;
+    }
+    let mut sum = vaddvq_f64(acc_s);
+    let mut sumsq = vaddvq_f64(acc_q);
+    while i < n {
+        let v = samples[i] as f64;
+        sum += v;
+        sumsq += v * v;
+        i += 1;
+    }
+    (sum, sumsq)
+}
+
 fn sums_scalar(samples: &[i16]) -> (f64, f64) {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut q0, mut q1, mut q2, mut q3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -92,7 +206,9 @@ fn base_channel_metrics(samples: &[i16], sample_rate_hz: f64) -> (f64, i32, f64,
     } else {
         sums_scalar(samples)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let (sum, sumsq) = unsafe { sums_neon(samples) };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let (sum, sumsq) = sums_scalar(samples);
     // min/max/clipping: passada inteira simples sobre o bloco.
     let (mut min, mut max) = (i32::MAX, i32::MIN);
@@ -563,5 +679,30 @@ mod tests {
         assert_eq!(full.clipping_ratio, fast.clipping_ratio);
         assert_eq!(full.flatline, fast.flatline);
         assert_eq!(full.bandpower, fast.bandpower);
+    }
+
+    #[test]
+    fn shannon_safety_e_blanking_artefato() {
+        // Pulso cortical seguro: -20 µA × 200 µs (4 nC = 0.004 µC) balanceado em eletrodo 1000 µm²
+        let ok = evaluate_biphasic_pulse(-20.0, 200.0, 20.0, 200.0, 1000.0);
+        assert!(ok.charge_balanced);
+        assert!(ok.safe_shannon, "k={}", ok.shannon_k);
+        assert!((ok.charge_phase1_nc - 4.0).abs() < 1e-6);
+
+        // Pulso desbalanceado (somente catódico) → inseguro
+        let unbal = evaluate_biphasic_pulse(-20.0, 200.0, 0.0, 200.0, 1000.0);
+        assert!(!unbal.charge_balanced);
+        assert!(!unbal.safe_shannon);
+
+        // Pulso excessivo (1000 µA × 1000 µs = 1 µC em 177 µm² → D=565k µC/cm², k >> 1.85)
+        let high = evaluate_biphasic_pulse(-1000.0, 1000.0, 1000.0, 1000.0, 177.0);
+        assert!(high.charge_balanced);
+        assert!(!high.safe_shannon, "k deveria exceder 1.85: {}", high.shannon_k);
+
+        // Blanking de artefato de estimulação interpola sobre o pico
+        let mut sig = vec![10.0, 10.0, 10.0, 9999.0, -9999.0, 20.0, 20.0];
+        blank_stimulation_artifact(&mut sig, &[3], 0, 2);
+        assert!(sig[3] > 10.0 && sig[3] < 20.0, "sig={sig:?}");
+        assert!(sig[4] > sig[3] && sig[4] < 20.0, "sig={sig:?}");
     }
 }

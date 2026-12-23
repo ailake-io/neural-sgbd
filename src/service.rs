@@ -1715,6 +1715,18 @@ pub fn verify_db(db: &Path) -> Result<HashMap<String, String>> {
             Err(e) => { results.insert(seg.segment_id, format!("FALHA: {e}")); }
         }
     }
+    for ev in catalog.list_event_segments(None, None)? {
+        let path = resolve_segment_path(db, &ev.path);
+        let check = match ev.kind.as_str() {
+            "nse" => neuralsgbd_storage::NseReader::open(&path).and_then(|r| r.verify().map(|_| ())),
+            "nss" => neuralsgbd_storage::NssReader::open(&path).and_then(|r| r.verify().map(|_| ())),
+            other => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tipo desconhecido: {other}"))),
+        };
+        match check {
+            Ok(()) => { results.insert(ev.segment_id, format!("OK ({})", ev.kind)); }
+            Err(e) => { results.insert(ev.segment_id, format!("FALHA: {e}")); }
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(wal_dir(db)) {
         for e in entries.flatten() {
             let p = e.path();
@@ -2576,4 +2588,329 @@ pub fn compact_wals(db: &Path) -> Result<CompactReport> {
         }
     }
     Ok(CompactReport { wals_removed: removed, bytes_reclaimed: reclaimed, wals_kept: kept })
+}
+
+// ---------------- v0.4.0: Neuralink N1 + Blindsight + Multi-taxa + HNSW Cross-Subject ----------------
+
+#[derive(Debug, Serialize)]
+pub struct StimSafetyJson {
+    pub charge_phase1_nc: f64,
+    pub net_charge_nc: f64,
+    pub charge_density_uc_cm2: f64,
+    pub shannon_k: f64,
+    pub charge_balanced: bool,
+    pub safe_shannon: bool,
+}
+
+pub fn evaluate_stim_safety(
+    phase1_ua: f64,
+    phase1_us: f64,
+    phase2_ua: f64,
+    phase2_us: f64,
+    electrode_area_um2: f64,
+) -> StimSafetyJson {
+    let r = neuralsgbd_dsp::evaluate_biphasic_pulse(
+        phase1_ua, phase1_us, phase2_ua, phase2_us, electrode_area_um2,
+    );
+    StimSafetyJson {
+        charge_phase1_nc: r.charge_phase1_nc,
+        net_charge_nc: r.net_charge_nc,
+        charge_density_uc_cm2: r.charge_density_uc_cm2,
+        shannon_k: r.shannon_k,
+        charge_balanced: r.charge_balanced,
+        safe_shannon: r.safe_shannon,
+    }
+}
+
+pub fn record_electrode_health(
+    db: &Path,
+    rig_id: &str,
+    channel_name: &str,
+    impedance_kohm: Option<f64>,
+    snr_db: Option<f64>,
+    status: &str,
+) -> Result<neuralsgbd_catalog::ElectrodeHealthRow> {
+    let catalog = Catalog::open(db)?;
+    catalog.upsert_rig(rig_id, rig_id, "{}")?;
+    let row = neuralsgbd_catalog::ElectrodeHealthRow {
+        health_id: format!("eh-{rig_id}-{channel_name}-{}", nanos_now()),
+        rig_id: rig_id.to_string(),
+        channel_name: channel_name.to_string(),
+        measured_at: String::new(),
+        impedance_kohm,
+        snr_db,
+        status: status.to_string(),
+    };
+    catalog.add_electrode_health(&row)?;
+    Ok(row)
+}
+
+pub fn add_telemetry(
+    db: &Path,
+    session_id: &str,
+    offset_s: f64,
+    temp_c: Option<f64>,
+    battery_pct: Option<f64>,
+    ble_packet_loss: Option<f64>,
+    charging_state: &str,
+) -> Result<neuralsgbd_catalog::DeviceTelemetryRow> {
+    let (origin, clock) = session_origin(db, session_id)?;
+    let dev = origin + (offset_s * 1e9) as i64;
+    let row = neuralsgbd_catalog::DeviceTelemetryRow {
+        telemetry_id: format!("tel-{session_id}-{}", nanos_now()),
+        session_id: session_id.to_string(),
+        device_ts_ns: dev,
+        ingest_ts_ns: clock.device_to_ingest(dev),
+        temp_c,
+        battery_pct,
+        ble_packet_loss,
+        charging_state: charging_state.to_string(),
+    };
+    Catalog::open(db)?.add_telemetry(&row)?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn calibrate_phosphene(
+    db: &Path,
+    rig_id: &str,
+    channel_name: &str,
+    azimuth_deg: f64,
+    elevation_deg: f64,
+    size_deg: f64,
+    threshold_ua: f64,
+    saturation_ua: Option<f64>,
+    color_hint: &str,
+    supersedes_id: Option<&str>,
+) -> Result<neuralsgbd_catalog::PhospheneRow> {
+    let catalog = Catalog::open(db)?;
+    catalog.upsert_rig(rig_id, rig_id, "{}")?;
+    let mut row = neuralsgbd_catalog::PhospheneRow {
+        map_id: format!("ph-{rig_id}-{channel_name}-{}", nanos_now()),
+        rig_id: rig_id.to_string(),
+        channel_name: channel_name.to_string(),
+        azimuth_deg,
+        elevation_deg,
+        size_deg,
+        threshold_ua,
+        saturation_ua,
+        color_hint: color_hint.to_string(),
+        version: 0,
+        supersedes_id: supersedes_id.map(|s| s.to_string()),
+        created_at: String::new(),
+    };
+    row.version = catalog.add_phosphene(&row)?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_psychophysics_trial(
+    db: &Path,
+    session_id: &str,
+    offset_s: f64,
+    task_type: &str,
+    stimulus_json: &str,
+    response_json: &str,
+    correct: Option<bool>,
+    reaction_time_ms: Option<f64>,
+    bps: Option<f64>,
+    phosphene_map_version: Option<i64>,
+    decoder_id: Option<&str>,
+) -> Result<neuralsgbd_catalog::PsychophysicsTrialRow> {
+    let (origin, clock) = session_origin(db, session_id)?;
+    let dev = origin + (offset_s * 1e9) as i64;
+    let row = neuralsgbd_catalog::PsychophysicsTrialRow {
+        trial_id: format!("tr-{session_id}-{}", nanos_now()),
+        session_id: session_id.to_string(),
+        device_ts_ns: dev,
+        ingest_ts_ns: clock.device_to_ingest(dev),
+        task_type: task_type.to_string(),
+        stimulus_json: stimulus_json.to_string(),
+        response_json: response_json.to_string(),
+        correct,
+        reaction_time_ms,
+        bps,
+        phosphene_map_version,
+        decoder_id: decoder_id.map(|s| s.to_string()),
+    };
+    Catalog::open(db)?.add_psychophysics_trial(&row)?;
+    Ok(row)
+}
+
+pub fn add_session_stream(
+    db: &Path,
+    session_id: &str,
+    name: &str,
+    modality: &str,
+    sample_rate_hz: f64,
+    n_channels: usize,
+    metadata_json: &str,
+) -> Result<neuralsgbd_catalog::StreamRow> {
+    let row = neuralsgbd_catalog::StreamRow {
+        stream_id: format!("st-{session_id}-{name}"),
+        session_id: session_id.to_string(),
+        name: name.to_string(),
+        modality: modality.to_string(),
+        sample_rate_hz,
+        n_channels: n_channels as i64,
+        metadata_json: metadata_json.to_string(),
+    };
+    Catalog::open(db)?.add_stream(&row)?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn write_spike_segment(
+    db: &Path,
+    session_id: &str,
+    seq: u64,
+    start_device_ts_ns: i64,
+    end_device_ts_ns: i64,
+    snippet_len: usize,
+    channel_names: &[String],
+    channels: &[neuralsgbd_storage::ChannelSpikes],
+) -> Result<neuralsgbd_catalog::EventSegmentRow> {
+    std::fs::create_dir_all(seg_dir(db))?;
+    let hdr = neuralsgbd_storage::NseHeader {
+        version: neuralsgbd_storage::nse::NSE_VERSION,
+        session_id: session_id.to_string(),
+        seq,
+        start_device_ts_ns,
+        end_device_ts_ns,
+        snippet_len,
+        channel_names: channel_names.to_vec(),
+    };
+    let file_name = format!("{session_id}_{seq:06}_{start_device_ts_ns}.nse");
+    let rel = format!("segments/{file_name}");
+    let info = neuralsgbd_storage::write_nse(seg_dir(db).join(&file_name), &hdr, channels)?;
+    let row = neuralsgbd_catalog::EventSegmentRow {
+        segment_id: format!("nse-{session_id}-{seq}"),
+        session_id: session_id.to_string(),
+        kind: "nse".into(),
+        path: rel,
+        seq: seq as i64,
+        start_device_ts_ns,
+        end_device_ts_ns,
+        item_count: info.total_spikes as i64,
+        max_shannon_k: None,
+        any_unsafe: false,
+        bytes_raw: info.bytes_raw as i64,
+        bytes_compressed: info.bytes_compressed as i64,
+    };
+    Catalog::open(db)?.record_event_segment(&row)?;
+    Ok(row)
+}
+
+#[allow(dead_code)]
+pub fn write_stim_segment(
+    db: &Path,
+    session_id: &str,
+    seq: u64,
+    phosphene_map_version: i64,
+    electrode_area_um2: f64,
+    frames: &[neuralsgbd_storage::StimFrame],
+) -> Result<neuralsgbd_catalog::EventSegmentRow> {
+    std::fs::create_dir_all(seg_dir(db))?;
+    let start_ts = frames.first().map(|f| f.device_ts_ns).unwrap_or(0);
+    let file_name = format!("{session_id}_{seq:06}_{start_ts}.nss");
+    let rel = format!("segments/{file_name}");
+    let info = neuralsgbd_storage::write_nss(
+        seg_dir(db).join(&file_name),
+        session_id,
+        seq,
+        phosphene_map_version,
+        electrode_area_um2,
+        frames,
+    )?;
+    let s = &info.header.safety;
+    let row = neuralsgbd_catalog::EventSegmentRow {
+        segment_id: format!("nss-{session_id}-{seq}"),
+        session_id: session_id.to_string(),
+        kind: "nss".into(),
+        path: rel,
+        seq: seq as i64,
+        start_device_ts_ns: info.header.start_device_ts_ns,
+        end_device_ts_ns: info.header.end_device_ts_ns,
+        item_count: s.total_commands as i64,
+        max_shannon_k: Some(s.max_shannon_k),
+        any_unsafe: s.any_unbalanced || s.any_shannon_exceeded,
+        bytes_raw: info.header.raw_len as i64,
+        bytes_compressed: info.header.comp_len as i64,
+    };
+    Catalog::open(db)?.record_event_segment(&row)?;
+    Ok(row)
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrossSubjectHit {
+    pub session_id: String,
+    pub subject_id: String,
+    pub segment_file: String,
+    pub segment_seq: u64,
+    pub window_index: usize,
+    pub start_sample: usize,
+    pub distance: f32,
+}
+
+/// Constrói (e persiste em `<db>/indices/windows_hnsw.json`) o índice HNSW
+/// cross-subject sobre todas as sessões do banco e retorna os `k` vizinhos
+/// espectrais mais próximos à janela de referência.
+pub fn similar_cross_subject(
+    db: &Path,
+    ref_session: &str,
+    ref_segment_seq: u64,
+    ref_window_index: usize,
+    k: usize,
+) -> Result<Vec<CrossSubjectHit>> {
+    let catalog = Catalog::open(db)?;
+    let sessions = catalog.list_sessions()?;
+    let mut entries = Vec::new();
+    for s in &sessions {
+        let qw = query_windows(db, &s.session_id, 1.0, 1.0, 0.01)?;
+        for w in qw.windows {
+            entries.push(neuralsgbd_storage::PersistedWindowEntry {
+                session_id: s.session_id.clone(),
+                subject_id: s.subject_id.clone(),
+                segment_file: w.segment_file,
+                segment_seq: w.segment_seq,
+                window_index: w.window_index,
+                start_sample: w.start_sample,
+                embedding: neuralsgbd_storage::bandpower_embedding(&w.bandpower_mean),
+            });
+        }
+    }
+    let idx_path = db.join("indices").join("windows_hnsw.json");
+    let persisted = neuralsgbd_storage::PersistedWindowIndex { entries };
+    persisted.save(&idx_path)?;
+
+    let ref_entry = persisted
+        .entries
+        .iter()
+        .find(|e| {
+            e.session_id == ref_session
+                && e.segment_seq == ref_segment_seq
+                && e.window_index == ref_window_index
+        })
+        .with_context(|| {
+            format!("janela ref {ref_session} seg#{ref_segment_seq} idx {ref_window_index} não encontrada")
+        })?;
+    let hits = persisted.search(&ref_entry.embedding, k + 1);
+    Ok(hits
+        .into_iter()
+        .filter(|(e, _)| {
+            !(e.session_id == ref_session
+                && e.segment_seq == ref_segment_seq
+                && e.window_index == ref_window_index)
+        })
+        .take(k)
+        .map(|(e, dist)| CrossSubjectHit {
+            session_id: e.session_id.clone(),
+            subject_id: e.subject_id.clone(),
+            segment_file: e.segment_file.clone(),
+            segment_seq: e.segment_seq,
+            window_index: e.window_index,
+            start_sample: e.start_sample,
+            distance: dist,
+        })
+        .collect())
 }

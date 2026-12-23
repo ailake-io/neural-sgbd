@@ -1,6 +1,13 @@
 from typing import Any, Optional, Sequence
 
 def open(path: str) -> "Database": ...
+def evaluate_stim_safety(
+    phase1_ua: float,
+    phase1_us: float,
+    phase2_ua: float,
+    phase2_us: float,
+    electrode_area_um2: float = 177.0,
+) -> dict[str, Any]: ...
 
 class SessionWriter:
     def __enter__(self) -> "SessionWriter": ...

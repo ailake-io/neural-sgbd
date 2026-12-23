@@ -282,6 +282,127 @@ impl Database {
     pub fn register_decoder(&self, name: &str, algorithm: &str, trained_on_session: &str, params_json: &str) -> Result<neuralsgbd_catalog::DecoderRow> {
         service::register_decoder(&self.path, name, algorithm, trained_on_session, params_json)
     }
+
+    // ---------- Neuralink N1 + Blindsight + Multi-taxa + HNSW Cross-Subject ----------
+    pub fn record_electrode_health(
+        &self,
+        rig_id: &str,
+        channel_name: &str,
+        impedance_kohm: Option<f64>,
+        snr_db: Option<f64>,
+        status: &str,
+    ) -> Result<neuralsgbd_catalog::ElectrodeHealthRow> {
+        service::record_electrode_health(&self.path, rig_id, channel_name, impedance_kohm, snr_db, status)
+    }
+
+    pub fn add_telemetry(
+        &self,
+        session_id: &str,
+        offset_s: f64,
+        temp_c: Option<f64>,
+        battery_pct: Option<f64>,
+        ble_packet_loss: Option<f64>,
+        charging_state: &str,
+    ) -> Result<neuralsgbd_catalog::DeviceTelemetryRow> {
+        service::add_telemetry(&self.path, session_id, offset_s, temp_c, battery_pct, ble_packet_loss, charging_state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn calibrate_phosphene(
+        &self,
+        rig_id: &str,
+        channel_name: &str,
+        azimuth_deg: f64,
+        elevation_deg: f64,
+        size_deg: f64,
+        threshold_ua: f64,
+        saturation_ua: Option<f64>,
+        color_hint: &str,
+        supersedes_id: Option<&str>,
+    ) -> Result<neuralsgbd_catalog::PhospheneRow> {
+        service::calibrate_phosphene(
+            &self.path, rig_id, channel_name, azimuth_deg, elevation_deg,
+            size_deg, threshold_ua, saturation_ua, color_hint, supersedes_id,
+        )
+    }
+
+    pub fn phosphene_map(&self, rig_id: &str, as_of: Option<&str>) -> Result<Vec<neuralsgbd_catalog::PhospheneRow>> {
+        let cat = neuralsgbd_catalog::Catalog::open(&self.path)?;
+        Ok(match as_of {
+            Some(ts) => cat.list_phosphene_map_as_of(rig_id, ts)?,
+            None => cat.list_phosphene_map(Some(rig_id))?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_psychophysics_trial(
+        &self,
+        session_id: &str,
+        offset_s: f64,
+        task_type: &str,
+        stimulus_json: &str,
+        response_json: &str,
+        correct: Option<bool>,
+        reaction_time_ms: Option<f64>,
+        bps: Option<f64>,
+        phosphene_map_version: Option<i64>,
+        decoder_id: Option<&str>,
+    ) -> Result<neuralsgbd_catalog::PsychophysicsTrialRow> {
+        service::add_psychophysics_trial(
+            &self.path, session_id, offset_s, task_type, stimulus_json, response_json,
+            correct, reaction_time_ms, bps, phosphene_map_version, decoder_id,
+        )
+    }
+
+    pub fn add_session_stream(
+        &self,
+        session_id: &str,
+        name: &str,
+        modality: &str,
+        sample_rate_hz: f64,
+        n_channels: usize,
+        metadata_json: &str,
+    ) -> Result<neuralsgbd_catalog::StreamRow> {
+        service::add_session_stream(&self.path, session_id, name, modality, sample_rate_hz, n_channels, metadata_json)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_spike_segment(
+        &self,
+        session_id: &str,
+        seq: u64,
+        start_device_ts_ns: i64,
+        end_device_ts_ns: i64,
+        snippet_len: usize,
+        channel_names: &[String],
+        channels: &[neuralsgbd_storage::ChannelSpikes],
+    ) -> Result<neuralsgbd_catalog::EventSegmentRow> {
+        service::write_spike_segment(
+            &self.path, session_id, seq, start_device_ts_ns, end_device_ts_ns,
+            snippet_len, channel_names, channels,
+        )
+    }
+
+    pub fn write_stim_segment(
+        &self,
+        session_id: &str,
+        seq: u64,
+        phosphene_map_version: i64,
+        electrode_area_um2: f64,
+        frames: &[neuralsgbd_storage::StimFrame],
+    ) -> Result<neuralsgbd_catalog::EventSegmentRow> {
+        service::write_stim_segment(&self.path, session_id, seq, phosphene_map_version, electrode_area_um2, frames)
+    }
+
+    pub fn similar_cross_subject(
+        &self,
+        ref_session: &str,
+        ref_segment_seq: u64,
+        ref_window_index: usize,
+        k: usize,
+    ) -> Result<Vec<service::CrossSubjectHit>> {
+        service::similar_cross_subject(&self.path, ref_session, ref_segment_seq, ref_window_index, k)
+    }
 }
 
 impl AsRef<Path> for Database {
@@ -414,6 +535,66 @@ mod tests {
         assert_eq!(comp.wals_removed, 2);
         assert!(comp.bytes_reclaimed > 0);
         assert!(db.verify().unwrap().values().all(|v| !v.starts_with("FALHA")));
+
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn v04_neuralink_n1_blindsight_e_hnsw_cross_subject() {
+        let p = tmp_db("v04_neuralink");
+        let db = Database::open(&p).unwrap();
+
+        // Duas sessões de sujeitos distintos para HNSW cross-subject
+        let mut o1 = service::IngestOpts::default();
+        o1.session_id = "n1-p01".into(); o1.subject_id = "PRIME-01".into();
+        o1.channels = 8; o1.sample_rate_hz = 250; o1.seconds = 2; o1.flush_seconds = 2; o1.sync_wal = false;
+        db.ingest_synthetic(&o1).unwrap();
+        let mut o2 = o1.clone();
+        o2.session_id = "bs-p02".into(); o2.subject_id = "BLINDSIGHT-02".into(); o2.seed = 99;
+        db.ingest_synthetic(&o2).unwrap();
+
+        // N1: saúde de eletrodo + telemetria + segmento .nse de spikes/snippets
+        db.record_electrode_health("rig-8ch", "CH001", Some(1900.0), Some(1.2), "retracted").unwrap();
+        db.add_telemetry("n1-p01", 1.0, Some(37.5), Some(84.0), Some(0.001), "discharging").unwrap();
+        let nse = db.write_spike_segment(
+            "n1-p01", 0, 0, 1_000_000_000, 4, &["CH001".into()],
+            &[neuralsgbd_storage::ChannelSpikes {
+                channel_idx: 0,
+                timestamps_ns: vec![10_000, 20_000],
+                snippets: vec![-100, -300, 100, 0, -90, -280, 95, 5],
+                mean_snr: 6.2,
+            }],
+        ).unwrap();
+        assert_eq!(nse.item_count, 2);
+
+        // Blindsight: mapa retinotópico + multi-taxa + .nss com auditoria Shannon + 2AFC
+        let ph = db.calibrate_phosphene("rig-8ch", "V1-01", 3.0, -1.5, 0.7, 20.0, Some(55.0), "white", None).unwrap();
+        assert_eq!(ph.version, 1);
+        db.add_session_stream("bs-p02", "camera_rgbd", "video", 60.0, 4, "{}").unwrap();
+        db.add_session_stream("bs-p02", "eye_tracker", "gaze", 250.0, 2, "{}").unwrap();
+        let nss = db.write_stim_segment(
+            "bs-p02", 0, ph.version, 1000.0,
+            &[neuralsgbd_storage::StimFrame {
+                frame_idx: 0, camera_frame_id: 1, device_ts_ns: 0, ingest_ts_ns: 100,
+                gaze_azimuth_deg: Some(0.5), gaze_elevation_deg: Some(0.0),
+                commands: vec![neuralsgbd_storage::StimCommand {
+                    channel_idx: 0, phase1_ua: -20.0, phase1_us: 200.0,
+                    phase2_ua: 20.0, phase2_us: 200.0, interphase_us: 50.0,
+                    freq_hz: 200.0, pulses: 4,
+                }],
+            }],
+        ).unwrap();
+        assert!(!nss.any_unsafe);
+        db.add_psychophysics_trial("bs-p02", 0.5, "2afc_landolt_c", "{}", "{}", Some(true), Some(380.0), None, Some(1), None).unwrap();
+
+        // HNSW cross-subject persistido + verify total (.nsg + .nse + .nss + WAL)
+        let hits = db.similar_cross_subject("n1-p01", 0, 0, 3).unwrap();
+        assert!(!hits.is_empty());
+        assert!(p.join("indices").join("windows_hnsw.json").exists());
+        let ver = db.verify().unwrap();
+        assert!(ver.values().all(|v| !v.starts_with("FALHA")), "{ver:?}");
+        assert!(ver.contains_key("nse-n1-p01-0"));
+        assert!(ver.contains_key("nss-bs-p02-0"));
 
         let _ = std::fs::remove_dir_all(&p);
     }
