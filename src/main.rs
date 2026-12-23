@@ -33,13 +33,21 @@ enum Cmd {
     Init,
     /// Shell interativo estilo duckdb (SQL do catálogo + SIGNAL_WINDOWS)
     Shell,
-    /// Sobe a interface visual web (dashboard, sinal, qualidade, consultas)
+    /// Sobe a interface visual web (dashboard, sinal, qualidade, consultas, Neuralink & Segurança)
     Serve {
         #[arg(long, default_value = "127.0.0.1")] host: String,
         #[arg(long, default_value_t = 7878)] port: u16,
         #[arg(long, default_value = "node-1")] node_id: String,
         /// Peers do cluster, separados por vírgula: http://host:porta,...
         #[arg(long, default_value = "")] peers: String,
+        /// Exige autenticação Bearer / X-API-Key (também ativa via env NSDB_REQUIRE_AUTH=1)
+        #[arg(long, env = "NSDB_REQUIRE_AUTH")] require_auth: bool,
+        /// Chave admin estática opcional (também aceita env NSDB_API_KEY)
+        #[arg(long, env = "NSDB_API_KEY")] api_key: Option<String>,
+        /// Certificado PEM para HTTPS/WSS nativo (requer build `--features tls`)
+        #[arg(long)] tls_cert: Option<PathBuf>,
+        /// Chave privada PEM para HTTPS/WSS nativo (requer build `--features tls`)
+        #[arg(long)] tls_key: Option<PathBuf>,
     },
     /// Ingere EEG sintético determinístico (WAL + segmentos + catálogo)
     IngestSynthetic {
@@ -126,9 +134,45 @@ enum Cmd {
     Verify,
     /// Trunca caudas corrompidas de WAL (após crash/kill -9)
     Recover,
-    /// Backup consistente completo para um novo diretório de banco
+    /// Backup consistente completo ou incremental para um diretório de banco
     Backup {
         #[arg(long)] to: PathBuf,
+        /// Copia apenas arquivos novos/alterados (pula segmentos imutáveis já salvos)
+        #[arg(long)] incremental: bool,
+    },
+    /// Restaura um banco a partir de um arquivo `.nsdb` ou diretório de backup
+    Restore {
+        #[arg(long)] from: PathBuf,
+        #[arg(long)] to: PathBuf,
+    },
+    /// Empacota todo o banco em um único arquivo `.nsdb` portátil (CRC32 + Zstd)
+    Pack {
+        #[arg(long)] to: PathBuf,
+    },
+    /// Extrai um arquivo `.nsdb` para um diretório de banco e verifica CRC32
+    Unpack {
+        #[arg(long)] from: PathBuf,
+        #[arg(long)] to: PathBuf,
+    },
+    /// Inspeciona conteúdo e integridade de um arquivo `.nsdb` sem extrair
+    InspectArchive {
+        #[arg(long)] file: PathBuf,
+    },
+    /// Política de retenção (remove segmentos/WALs de sessões expiradas mantendo auditoria)
+    Retention {
+        #[arg(long)] keep_sessions: Option<usize>,
+        #[arg(long)] keep_days: Option<u64>,
+        #[arg(long)] dry_run: bool,
+    },
+    /// Gerencia chaves de API RBAC (`read` | `ingest` | `admin`)
+    Auth {
+        #[command(subcommand)]
+        action: AuthCmd,
+    },
+    /// Consulta trilha de auditoria clínica (`audit_log`, append-only)
+    Audit {
+        #[arg(long, default_value_t = 50)] limit: usize,
+        #[arg(long)] action: Option<String>,
     },
     /// Grava de um equipamento/fonte: synthetic | csv:<path> | tcp:<addr> | lsl:<nome> | openbci-udp:<addr> | openbci-serial:<porta>
     Record {
@@ -344,6 +388,22 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Cria nova chave de API RBAC (o segredo é exibido uma única vez)
+    CreateKey {
+        #[arg(long)] name: String,
+        /// Papel: read | ingest | admin
+        #[arg(long, default_value = "read")] role: String,
+    },
+    /// Lista chaves cadastradas (sem segredos)
+    ListKeys,
+    /// Revoga uma chave pelo key_id
+    RevokeKey {
+        key_id: String,
+    },
+}
+
 fn print_json<T: serde::Serialize>(v: &T) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -555,9 +615,19 @@ fn main() -> Result<()> {
             println!("Banco inicializado em {}", db.display());
             println!("  UI visual:  nsdb --db {} serve", db.display());
         }
-        Cmd::Serve { host, port, node_id, peers } => {
+        Cmd::Serve { host, port, node_id, peers, require_auth, api_key, tls_cert, tls_key } => {
             let peers: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
-            web::serve(db, &host, port, &node_id, peers)?;
+            web::serve(web::ServeOpts {
+                db,
+                host,
+                port,
+                node_id,
+                peers,
+                require_auth,
+                api_key,
+                tls_cert,
+                tls_key,
+            })?;
         }
         Cmd::Shell => {
             run_shell(&db)?;
@@ -710,11 +780,143 @@ fn main() -> Result<()> {
                 anyhow::bail!("{fails} verificação(ões) falharam");
             }
         }
-        Cmd::Backup { to } => {
-            let results = service::backup_db(&db, &to)?;
-            let bad = results.values().filter(|v| v.starts_with("FALHA")).count();
-            println!("backup criado em {} ({} itens verificados, {} falhas)", to.display(), results.len(), bad);
-            if bad > 0 { anyhow::bail!("backup com verificações falhando"); }
+        Cmd::Backup { to, incremental } => {
+            if incremental {
+                let rep = service::backup_db_incremental(&db, &to)?;
+                let bad = rep.verified.values().filter(|v| v.starts_with("FALHA")).count();
+                if format == OutputFormat::Json {
+                    print_json(&rep);
+                } else {
+                    println!(
+                        "backup ({}) em {}: {} copiado(s), {} pulado(s), {:.2} MB, {} verificado(s) ({} falhas)",
+                        rep.mode, to.display(), rep.files_copied, rep.files_skipped,
+                        rep.bytes_copied as f64 / 1_048_576.0, rep.verified.len(), bad
+                    );
+                }
+                if bad > 0 { anyhow::bail!("backup com verificações falhando"); }
+            } else {
+                let results = service::backup_db(&db, &to)?;
+                let bad = results.values().filter(|v| v.starts_with("FALHA")).count();
+                if format == OutputFormat::Json {
+                    print_json(&results);
+                } else {
+                    println!("backup criado em {} ({} itens verificados, {} falhas)", to.display(), results.len(), bad);
+                }
+                if bad > 0 { anyhow::bail!("backup com verificações falhando"); }
+            }
+        }
+        Cmd::Restore { from, to } => {
+            let rep = service::restore_db(&from, &to)?;
+            let bad = rep.verified.values().filter(|v| v.starts_with("FALHA")).count();
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "restore ({}) {} → {} ({} arquivos, {} verificados, {} falhas)",
+                    rep.mode, rep.source, rep.dest, rep.files, rep.verified.len(), bad
+                );
+            }
+            if bad > 0 { anyhow::bail!("restore com verificações falhando"); }
+        }
+        Cmd::Pack { to } => {
+            let rep = service::pack_db(&db, &to)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "empacotado {} ({} arquivos · {:.2} MB → {:.2} MB)",
+                    rep.path, rep.files, rep.bytes_raw as f64 / 1_048_576.0, rep.bytes_archive as f64 / 1_048_576.0
+                );
+            }
+        }
+        Cmd::Unpack { from, to } => {
+            let rep = service::unpack_db(&from, &to)?;
+            let bad = rep.verified.values().filter(|v| v.starts_with("FALHA")).count();
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "extraído {} → {} ({} arquivos · {} verificados, {} falhas)",
+                    rep.source, rep.dest, rep.files, rep.verified.len(), bad
+                );
+            }
+            if bad > 0 { anyhow::bail!("unpack com verificações falhando"); }
+        }
+        Cmd::InspectArchive { file } => {
+            let rep = service::inspect_nsdb(&file)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "{}: {} arquivo(s) · bruto {:.2} MB · arquivo {:.2} MB",
+                    rep.path, rep.files, rep.bytes_raw as f64 / 1_048_576.0, rep.bytes_archive as f64 / 1_048_576.0
+                );
+                for e in &rep.entries {
+                    println!("  {:40} {:>10} B → {:>10} B [{}] crc={:#010x}", e.rel_path, e.raw_len, e.stored_len, e.codec, e.crc32);
+                }
+            }
+        }
+        Cmd::Retention { keep_sessions, keep_days, dry_run } => {
+            let rep = service::apply_retention(&db, keep_sessions, keep_days, dry_run)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "retention (dry_run={}): {} avaliadas, {} podadas, {} arquivos ({:.2} MB)",
+                    rep.dry_run, rep.sessions_evaluated, rep.sessions_pruned.len(),
+                    rep.files_removed, rep.bytes_reclaimed as f64 / 1_048_576.0
+                );
+            }
+        }
+        Cmd::Auth { action } => {
+            let cat = Catalog::open(&db)?;
+            match action {
+                AuthCmd::CreateKey { name, role } => {
+                    let r = neuralsgbd_catalog::Role::parse(&role)
+                        .context("papel inválido: use read | ingest | admin")?;
+                    let (row, secret) = cat.create_api_key(&name, r)?;
+                    let _ = cat.append_audit("cli", "admin", "auth.create_key", &row.key_id, "ok", &serde_json::json!({"name": name, "role": r.as_str()}).to_string());
+                    if format == OutputFormat::Json {
+                        print_json(&serde_json::json!({"key": row, "secret": secret}));
+                    } else {
+                        println!("chave criada: {} ({}) papel={}", row.key_id, row.name, row.role);
+                        println!("SEGREDO (salve agora — exibido uma única vez):\n  {secret}");
+                    }
+                }
+                AuthCmd::ListKeys => {
+                    let keys = cat.list_api_keys()?;
+                    if format == OutputFormat::Json {
+                        print_json(&keys);
+                    } else {
+                        for k in keys {
+                            let st = k.revoked_at.as_deref().unwrap_or("ativa");
+                            println!("{} · {:16} · {:6} · {} · {}", k.key_id, k.name, k.role, k.created_at, st);
+                        }
+                    }
+                }
+                AuthCmd::RevokeKey { key_id } => {
+                    let ok = cat.revoke_api_key(&key_id)?;
+                    let _ = cat.append_audit("cli", "admin", "auth.revoke_key", &key_id, if ok { "ok" } else { "not_found" }, "{}");
+                    if format == OutputFormat::Json {
+                        print_json(&serde_json::json!({"key_id": key_id, "revoked": ok}));
+                    } else if ok {
+                        println!("chave {key_id} revogada");
+                    } else {
+                        println!("chave {key_id} não encontrada ou já revogada");
+                    }
+                }
+            }
+        }
+        Cmd::Audit { limit, action } => {
+            let cat = Catalog::open(&db)?;
+            let rows = cat.list_audit(limit, action.as_deref())?;
+            if format == OutputFormat::Json {
+                print_json(&rows);
+            } else {
+                for r in rows {
+                    println!("{} | {:14} | {:6} | {:20} | {:24} | {}", r.ts, r.actor_id, r.role, r.action, r.resource, r.outcome);
+                }
+            }
         }
         Cmd::Recover => {
             let out = service::recover_db(&db)?;

@@ -3,6 +3,7 @@
 //! a mesma camada da CLI: zero lógica duplicada, zero mock.
 
 use crate::service;
+use neuralsgbd_catalog::{constant_time_eq, Catalog, Role};
 use neuralsgbd_storage::SegmentReader;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -12,6 +13,50 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
+
+/// Abstração de transporte TCP puro ou TLS nativo (`--features tls` via rustls).
+enum ConnStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+}
+
+impl ConnStream {
+    fn set_read_timeout(&self, dur: Option<std::time::Duration>) {
+        match self {
+            ConnStream::Plain(s) => { let _ = s.set_read_timeout(dur); }
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(s) => { let _ = s.sock.set_read_timeout(dur); }
+        }
+    }
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(s) => s.flush(),
+        }
+    }
+}
 
 const INDEX_HTML: &str = include_str!("index.html");
 
@@ -60,10 +105,18 @@ fn q<'a>(params: &'a HashMap<String, String>, key: &str, default: &'a str) -> &'
     params.get(key).map(|s| s.as_str()).unwrap_or(default)
 }
 
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
-    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 500 => "Internal Server Error", _ => "OK" };
+fn respond(stream: &mut ConnStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -134,7 +187,7 @@ pub fn ws_accept_key(sec_key: &str) -> String {
     b64_encode(&sha1(combined.as_bytes()))
 }
 
-fn ws_send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+fn ws_send_frame(stream: &mut ConnStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut hdr = Vec::with_capacity(10);
     hdr.push(0x80 | (opcode & 0x0F));
     let len = payload.len();
@@ -155,7 +208,7 @@ fn ws_send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io:
 /// WebSocket RFC 6455 closed-loop (`/api/ws/live?session=...`): assina
 /// diretamente o `RingBuffer` in-memory via `LiveHub::wait_since` (acorda em
 /// microssegundos sem polling de disco), com fallback incremental ao WAL.
-fn stream_live_ws(db: &PathBuf, params: &HashMap<String, String>, head: &str, stream: &mut TcpStream) {
+fn stream_live_ws(db: &PathBuf, params: &HashMap<String, String>, head: &str, stream: &mut ConnStream) {
     let Some(key) = header_val(head, "sec-websocket-key") else {
         let _ = respond(stream, 400, "text/plain", b"Missing Sec-WebSocket-Key");
         return;
@@ -215,7 +268,7 @@ fn stream_live_ws(db: &PathBuf, params: &HashMap<String, String>, head: &str, st
 
 /// SSE contínuo: acorda via `LiveHub` (baixa latência) e faz fallback
 /// incremental no WAL a partir do último offset válido.
-fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut TcpStream) {
+fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut ConnStream) {
     let session = q(params, "session", "").to_string();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
@@ -264,7 +317,7 @@ fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut 
     }
 }
 
-fn json_response(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()> {
+fn json_response(stream: &mut ConnStream, status: u16, value: &Value) -> Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_default();
     respond(stream, status, "application/json; charset=utf-8", &body)
 }
@@ -274,6 +327,120 @@ pub struct ServerState {
     pub db: PathBuf,
     pub node_id: String,
     pub peers: Vec<String>,
+    pub require_auth: bool,
+    pub static_admin_key: Option<String>,
+    pub tls_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServeOpts {
+    pub db: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub node_id: String,
+    pub peers: Vec<String>,
+    pub require_auth: bool,
+    pub api_key: Option<String>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+}
+
+/// Papel mínimo exigido por rota da API (`None` = público, ex.: HTML da UI).
+fn required_role_for(method: &str, path: &str) -> Option<Role> {
+    if !path.starts_with("/api/") {
+        return None;
+    }
+    if path.starts_with("/api/internal/")
+        || path.starts_with("/api/audit")
+        || path.starts_with("/api/auth/")
+        || path == "/api/backup"
+        || path == "/api/compact"
+    {
+        return Some(Role::Admin);
+    }
+    if method == "POST" {
+        if path == "/api/sql" || path == "/api/neuralink/stim-check" {
+            return Some(Role::Read);
+        }
+        return Some(Role::Ingest);
+    }
+    Some(Role::Read)
+}
+
+fn extract_token(head: &str, params: &HashMap<String, String>) -> Option<String> {
+    if let Some(auth) = header_val(head, "authorization") {
+        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let t = tok.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    if let Some(k) = header_val(head, "x-api-key") {
+        let t = k.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    params.get("token").filter(|s| !s.is_empty()).cloned()
+}
+
+struct AuthActor {
+    actor_id: String,
+    role: Role,
+}
+
+/// Verifica autenticação/RBAC quando habilitada (`--require-auth`, `--api-key`
+/// ou existência de chaves ativas em `api_keys`). Retorna `Ok(Some(actor))` ou
+/// `Err((http_status, msg))`.
+fn check_auth(
+    state: &ServerState,
+    method: &str,
+    path: &str,
+    head: &str,
+    params: &HashMap<String, String>,
+) -> std::result::Result<AuthActor, (u16, String)> {
+    let Some(required) = required_role_for(method, path) else {
+        return Ok(AuthActor { actor_id: "public".into(), role: Role::Read });
+    };
+    let catalog = Catalog::open(&state.db).map_err(|e| (500, e.to_string()))?;
+    let active = state.require_auth
+        || state.static_admin_key.is_some()
+        || catalog.has_active_api_keys().unwrap_or(false);
+    if !active {
+        return Ok(AuthActor { actor_id: "local-open".into(), role: Role::Admin });
+    }
+    let Some(token) = extract_token(head, params) else {
+        let _ = catalog.append_audit("anonymous", "", &format!("http.{method}"), path, "denied", r#"{"reason":"missing_token"}"#);
+        return Err((401, "autenticação obrigatória: envie Authorization: Bearer <chave> ou X-API-Key".into()));
+    };
+    if let Some(ref admin_key) = state.static_admin_key {
+        if constant_time_eq(admin_key.as_bytes(), token.as_bytes()) {
+            return Ok(AuthActor { actor_id: "static-admin".into(), role: Role::Admin });
+        }
+    }
+    match catalog.verify_api_key(&token) {
+        Ok(Some(key_row)) => {
+            let role = Role::parse(&key_row.role).unwrap_or(Role::Read);
+            if !role.allows(required) {
+                let _ = catalog.append_audit(
+                    &key_row.key_id,
+                    role.as_str(),
+                    &format!("http.{method}"),
+                    path,
+                    "denied",
+                    &json!({"required": required.as_str()}).to_string(),
+                );
+                return Err((403, format!("permissão insuficiente: requer papel '{}', chave possui '{}'", required.as_str(), role.as_str())));
+            }
+            Ok(AuthActor { actor_id: key_row.key_id, role })
+        }
+        Ok(None) => {
+            let _ = catalog.append_audit("invalid-token", "", &format!("http.{method}"), path, "denied", r#"{"reason":"invalid_key"}"#);
+            Err((401, "chave de API inválida ou revogada".into()))
+        }
+        Err(e) => Err((500, e.to_string())),
+    }
 }
 
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -297,8 +464,8 @@ fn header_val(head: &str, name: &str) -> Option<String> {
 
 /// Lê cabeçalho e corpo HTTP em bytes crus (evita corrupção de UTF-8 multi-byte
 /// ou payloads binários e respeita exatamente `Content-Length`).
-fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Vec<u8>)>> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+fn read_http_request(stream: &mut ConnStream) -> Result<Option<(String, Vec<u8>)>> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -336,7 +503,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Vec<u8>)>
     Ok(Some((head, body)))
 }
 
-fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
+fn handle(state: ServerState, mut stream: ConnStream) -> Result<()> {
     let db = state.db.clone();
     let peers = state.peers.clone();
     let node_id = state.node_id.clone();
@@ -353,6 +520,10 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
     if method == "OPTIONS" {
         return respond(&mut stream, 200, "text/plain", b"");
     }
+    let actor = match check_auth(&state, method, path, &head, &params) {
+        Ok(a) => a,
+        Err((code, msg)) => return json_response(&mut stream, code, &json!({"error": msg})),
+    };
     // WebSocket closed-loop direto no RingBuffer (< 1 ms de wakeup).
     if method == "GET" && path == "/api/ws/live" {
         stream_live_ws(&db, &params, &head, &mut stream);
@@ -371,11 +542,104 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
             }
             ("GET", "/api/status") => {
                 let mut v = serde_json::to_value(service::status(&db)?)?;
+                let cat = Catalog::open(&db)?;
+                let auth_enabled = state.require_auth
+                    || state.static_admin_key.is_some()
+                    || cat.has_active_api_keys().unwrap_or(false);
                 if let Some(o) = v.as_object_mut() {
                     o.insert("node_id".into(), json!(node_id));
                     o.insert("peers".into(), json!(peers));
+                    o.insert("auth_enabled".into(), json!(auth_enabled));
+                    o.insert("tls_enabled".into(), json!(state.tls_enabled));
                 }
                 Ok(v)
+            }
+            ("GET", "/api/neuralink/overview") => {
+                let cat = Catalog::open(&db)?;
+                let rigs = cat.list_rigs()?;
+                let session = params.get("session").filter(|s| !s.is_empty()).map(|s| s.as_str());
+                let rig_param = params.get("rig").filter(|s| !s.is_empty()).cloned().or_else(|| {
+                    if let Some(sid) = session {
+                        cat.list_sessions().ok()?.into_iter().find(|s| s.session_id == sid).map(|s| s.rig_id)
+                    } else {
+                        rigs.first().map(|(id, _)| id.clone())
+                    }
+                });
+                let as_of = params.get("as_of").filter(|s| !s.is_empty()).map(|s| s.as_str());
+                let phosphenes = match (&rig_param, as_of) {
+                    (Some(r), Some(ts)) => cat.list_phosphene_map_as_of(r, ts)?,
+                    (Some(r), None) => cat.list_phosphene_map(Some(r.as_str()))?,
+                    (None, _) => Vec::new(),
+                };
+                let electrode_health = cat.list_electrode_health(rig_param.as_deref())?;
+                let telemetry = cat.list_telemetry(session)?;
+                let trials = cat.list_psychophysics_trials(session)?;
+                let event_segments = cat.list_event_segments(session, None)?;
+                let streams = cat.list_streams(session)?;
+                Ok(json!({
+                    "rig_id": rig_param,
+                    "rigs": rigs.into_iter().map(|(id, name)| json!({"rig_id": id, "name": name})).collect::<Vec<_>>(),
+                    "phosphenes": phosphenes,
+                    "electrode_health": electrode_health,
+                    "telemetry": telemetry,
+                    "trials": trials,
+                    "event_segments": event_segments,
+                    "streams": streams,
+                }))
+            }
+            ("POST", "/api/neuralink/stim-check") => {
+                let b: Value = serde_json::from_str(&body).context("JSON inválido em /api/neuralink/stim-check")?;
+                let p1_ua = b["phase1_ua"].as_f64().unwrap_or(-20.0);
+                let p1_us = b["phase1_us"].as_f64().unwrap_or(200.0);
+                let p2_ua = b["phase2_ua"].as_f64().unwrap_or(-p1_ua);
+                let p2_us = b["phase2_us"].as_f64().unwrap_or(p1_us);
+                let area = b["area_um2"].as_f64().unwrap_or(177.0);
+                let rep = neuralsgbd_dsp::evaluate_biphasic_pulse(p1_ua, p1_us, p2_ua, p2_us, area);
+                Ok(json!({
+                    "charge_phase1_nc": rep.charge_phase1_nc,
+                    "net_charge_nc": rep.net_charge_nc,
+                    "charge_density_uc_cm2": rep.charge_density_uc_cm2,
+                    "shannon_k": rep.shannon_k,
+                    "charge_balanced": rep.charge_balanced,
+                    "safe_shannon": rep.safe_shannon,
+                }))
+            }
+            ("GET", "/api/audit") => {
+                let limit: usize = q(&params, "limit", "50").parse().unwrap_or(50).min(500);
+                let action = params.get("action").filter(|s| !s.is_empty()).map(|s| s.as_str());
+                let cat = Catalog::open(&db)?;
+                Ok(serde_json::to_value(cat.list_audit(limit, action)?)?)
+            }
+            ("GET", "/api/auth/keys") => {
+                let cat = Catalog::open(&db)?;
+                Ok(serde_json::to_value(cat.list_api_keys()?)?)
+            }
+            ("POST", "/api/auth/keys") => {
+                let b: Value = serde_json::from_str(&body).context("JSON inválido em /api/auth/keys")?;
+                let name = b["name"].as_str().unwrap_or("api-key");
+                let role_str = b["role"].as_str().unwrap_or("read");
+                let role = Role::parse(role_str).context("papel inválido: use read | ingest | admin")?;
+                let cat = Catalog::open(&db)?;
+                let (row, secret) = cat.create_api_key(name, role)?;
+                let _ = cat.append_audit(&actor.actor_id, actor.role.as_str(), "auth.create_key", &row.key_id, "ok", &json!({"name": name, "role": role.as_str()}).to_string());
+                Ok(json!({"key": row, "secret": secret}))
+            }
+            ("POST", "/api/backup") => {
+                let b: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let out_str = b["to"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| db.join(format!("backup-{ts}.nsdb")).display().to_string());
+                let out_path = PathBuf::from(&out_str);
+                let rep = service::pack_db(&db, &out_path)?;
+                let cat = Catalog::open(&db)?;
+                let _ = cat.append_audit(&actor.actor_id, actor.role.as_str(), "ops.backup", &out_str, "ok", &json!({"files": rep.files, "bytes_archive": rep.bytes_archive}).to_string());
+                Ok(serde_json::to_value(rep)?)
             }
             ("GET", "/api/internal/segment-file") => {
                 let session = q(&params, "session", "");
@@ -534,6 +798,15 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
     if path == "/" && method == "GET" {
         return respond(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes());
     }
+    // Registra trilha de auditoria em mutações bem-sucedidas (exceto endpoints que já auditam)
+    if method == "POST"
+        && result.is_ok()
+        && !matches!(path, "/api/sql" | "/api/neuralink/stim-check" | "/api/auth/keys" | "/api/backup")
+    {
+        if let Ok(cat) = Catalog::open(&db) {
+            let _ = cat.append_audit(&actor.actor_id, actor.role.as_str(), "http.POST", path, "ok", "{}");
+        }
+    }
     match result {
         Ok(v) => {
             if path.starts_with("/api/") && v.get("error").is_some() {
@@ -546,20 +819,84 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
     }
 }
 
-pub fn serve(db: PathBuf, host: &str, port: u16, node_id: &str, peers: Vec<String>) -> Result<()> {
+#[cfg(feature = "tls")]
+fn build_tls_config(cert_path: &std::path::Path, key_path: &std::path::Path) -> Result<std::sync::Arc<rustls::ServerConfig>> {
+    use std::io::BufReader;
+    let cert_file = std::fs::File::open(cert_path)
+        .with_context(|| format!("abrir certificado TLS {}", cert_path.display()))?;
+    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<std::result::Result<_, _>>()
+        .context("ler certificados PEM")?;
+    let key_file = std::fs::File::open(key_path)
+        .with_context(|| format!("abrir chave privada TLS {}", key_path.display()))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .context("ler chave privada PEM")?
+        .context("nenhuma chave privada encontrada no PEM")?;
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("configurar rustls ServerConfig")?;
+    Ok(std::sync::Arc::new(cfg))
+}
+
+pub fn serve(opts: ServeOpts) -> Result<()> {
     // garante catálogo/diretórios mesmo num db vazio
-    let _ = neuralsgbd_catalog::Catalog::open(&db);
-    let state = ServerState { db: db.clone(), node_id: node_id.to_string(), peers: peers.clone() };
-    let listener = TcpListener::bind((host, port))
-        .with_context(|| format!("bind {host}:{port} (porta em uso?)"))?;
-    println!("Neural-SGBD UI → http://{host}:{port}/  (db: {} · nó: {} · peers: {})  Ctrl+C para parar",
-        db.display(), node_id, if peers.is_empty() { "nenhum".to_string() } else { peers.join(",") });
+    let _ = Catalog::open(&opts.db);
+    let tls_enabled = opts.tls_cert.is_some() || opts.tls_key.is_some();
+    #[cfg(feature = "tls")]
+    let tls_cfg = match (&opts.tls_cert, &opts.tls_key) {
+        (Some(c), Some(k)) => Some(build_tls_config(c, k)?),
+        (None, None) => None,
+        _ => anyhow::bail!("para TLS informe tanto --tls-cert quanto --tls-key"),
+    };
+    #[cfg(not(feature = "tls"))]
+    if tls_enabled {
+        anyhow::bail!("TLS nativo requer build com `--features tls` (ex.: cargo build --release --features tls)");
+    }
+
+    let state = ServerState {
+        db: opts.db.clone(),
+        node_id: opts.node_id.clone(),
+        peers: opts.peers.clone(),
+        require_auth: opts.require_auth,
+        static_admin_key: opts.api_key.clone(),
+        tls_enabled,
+    };
+    let listener = TcpListener::bind((opts.host.as_str(), opts.port))
+        .with_context(|| format!("bind {}:{} (porta em uso?)", opts.host, opts.port))?;
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let auth_mode = if opts.require_auth || opts.api_key.is_some() {
+        "RBAC ativo"
+    } else {
+        "aberto (ou automático se houver api_keys)"
+    };
+    println!(
+        "Neural-SGBD UI → {scheme}://{}:{}/  (db: {} · nó: {} · auth: {auth_mode} · peers: {})  Ctrl+C para parar",
+        opts.host,
+        opts.port,
+        opts.db.display(),
+        opts.node_id,
+        if opts.peers.is_empty() { "nenhum".to_string() } else { opts.peers.join(",") }
+    );
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let st = state.clone();
+                #[cfg(feature = "tls")]
+                let tcfg = tls_cfg.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle(st, s) {
+                    #[cfg(feature = "tls")]
+                    let conn = if let Some(cfg) = tcfg {
+                        match rustls::ServerConnection::new(cfg) {
+                            Ok(sc) => ConnStream::Tls(Box::new(rustls::StreamOwned::new(sc, s))),
+                            Err(e) => { eprintln!("tls handshake: {e}"); return; }
+                        }
+                    } else {
+                        ConnStream::Plain(s)
+                    };
+                    #[cfg(not(feature = "tls"))]
+                    let conn = ConnStream::Plain(s);
+                    if let Err(e) = handle(st, conn) {
                         eprintln!("web: {e:#}");
                     }
                 });
@@ -819,5 +1156,26 @@ mod tests {
             ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn rbac_routes_e_token_extraction() {
+        assert_eq!(required_role_for("GET", "/"), None);
+        assert_eq!(required_role_for("GET", "/api/sessions"), Some(Role::Read));
+        assert_eq!(required_role_for("POST", "/api/ingest-frame"), Some(Role::Ingest));
+        assert_eq!(required_role_for("GET", "/api/audit"), Some(Role::Admin));
+        assert_eq!(required_role_for("POST", "/api/backup"), Some(Role::Admin));
+
+        let mut q = HashMap::new();
+        assert_eq!(
+            extract_token("GET /api/status HTTP/1.1\r\nAuthorization: Bearer nsdb_abc123\r\n", &q).as_deref(),
+            Some("nsdb_abc123")
+        );
+        assert_eq!(
+            extract_token("GET /api/status HTTP/1.1\r\nX-API-Key: nsdb_xyz\r\n", &q).as_deref(),
+            Some("nsdb_xyz")
+        );
+        q.insert("token".into(), "nsdb_qs".into());
+        assert_eq!(extract_token("GET /api/ws/live HTTP/1.1\r\n", &q).as_deref(), Some("nsdb_qs"));
     }
 }

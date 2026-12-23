@@ -1,62 +1,56 @@
 # Roadmap — Neural-SGBD
 
-## Fase 1 — Núcleo durável (MVP atual) ✅/🚧
-- [x] WAL append-only + CRC32 + recovery (trunca cauda corrupta)
-- [x] Ring buffer bounded (hot path closed-loop)
+## Fase 1 — Núcleo durável (v0.1–v0.2) ✅
+- [x] WAL append-only + CRC32 + recovery (trunca cauda corrupta) + group-commit + `io_uring` opcional
+- [x] Ring buffer bounded + `LiveHub` (`Condvar` wakeup < 1 ms) para closed-loop
 - [x] Relógio duplo `device_ts`/`ingest_ts` + drift por segmento
-- [x] Flush 4 s → segmentos imutáveis channel-major `.nsg`
-- [x] Delta(i16)+Zstd, CRC32 por bloco
+- [x] Flush → segmentos imutáveis channel-major `.nsg` com footer `NIDX` (1 `pread` p/ 1024ch)
+- [x] Delta(i16)+Zstd, CRC32 por bloco + escalas físicas por canal (`f32` µV)
 - [x] Zone maps: rms, p2p, clipping, flatline, line-noise 50/60, bandpower[5]
 - [x] Catálogo SQLite: subjects/sessions/rigs/electrodes/assessments/annotations(+trigger append-only)/segments
-- [x] DSP: `re_reference_car`, FFT+`bandpower`, `signal_windows`
-- [x] CLI: `init`, `ingest-synthetic`, `segments`, `query-windows` (pruning), `verify`, `bench`, `recover`
-- [x] **UI visual web embutida** (`nsdb serve`, ADR-0006): dashboard, gráfico de sinal (canvas), tabela de qualidade/zone maps, bandpower por janela, botão de ingestão sintética — sobre API JSON real, não mock
-- [x] Testes: roundtrip WAL/segmento, corrupção, CAR, bandpower, pruning
-- [x] Crash simulado: kill -9 durante ingestão → `recover`+`verify` sem perda dos frames confirmados
+- [x] DSP: `re_reference_car`, `realfft` f32 SIMD (`bandpower`), `signal_windows`, blanking de artefato, critério de Shannon `k ≤ 1.85`
+- [x] **UI visual web embutida** (`nsdb serve`, ADR-0006): waveform multi-canal (zoom/pan/CAR/marcadores), osciloscópio live (WebSocket RFC 6455 / SSE), qualidade, bandpower, SQL, abas **Blindsight** (mapa retinotópico de fosfenos + calculadora Shannon), **Neuralink N1** (saúde de eletrodos/threads + telemetria + `.nse`/`.nss`) e **Segurança & Operação** (RBAC + auditoria + `.nsdb`)
 
-## Fase 2 — Compressão/índices experimentais
+## Fase 2 — Compressão/índices experimentais (v0.6.0)
 - [ ] LPC vs Delta vs Delta-of-Delta: benchmark de razão×CPU em EEG real (EDF público)
 - [~] Zstd nível adaptativo por tamanho de bloco (feito); LZ4 frame p/ blocos quentes pendente
-- [x] Bitmap `missing_channels` no header (canais podados/ausentes); zone maps agregados por sessão pendentes
-- [ ] `EXPLAIN ANALYZE` textual (blocos lidos/pulados, bytes) — base já sai em `query-windows --explain`
+- [x] Bitmap `missing_channels` no header; zone maps agregados por sessão pendentes
+- [ ] `EXPLAIN ANALYZE` textual completo em SQL (base já sai em `query-windows` e UI)
 
-## Fase 3 — Multi-modal e importadores
-- [x] `ALIGN_NEAREST` multi-taxa/multi-stream via timeline de ingestão (`nsdb align`, DSP testado)
-- [x] Importador EDF/EDF+ (+anotações TAL); CSV via conector `record`
-- [x] Importadores BDF (24-bit) e Zarr v2 (leitura, chaves `/` e `.`)
+## Fase 3 — Multi-modal, Conectores & Neuralink (v0.3–v0.4) ✅
+- [x] `ALIGN_NEAREST` multi-taxa/multi-stream via timeline de ingestão (`nsdb align`)
+- [x] Importadores unificados (`nsdb import`): EDF/EDF+, BDF (24-bit), CSV, Zarr v2; exportação `.csv`/`.npy`
+- [x] Conectores streaming: `tcp:<addr>`, `lsl:<nome>` (`--features lsl`), OpenBCI UDP/serial
 - [x] `SPLIT BY subject_id RATIO SEED` determinístico (`nsdb split`)
-- [x] Anotações: consulta `AS OF` + CLI `annotate`/`annotations --as-of`
+- [x] Anotações & mapa de fosfenos: consulta temporal `AS OF` + triggers append-only
+- [x] **Suporte 100% Neuralink N1 Telepathy & Blindsight** ([NEURALINK_PROTOCOL.md](NEURALINK_PROTOCOL.md)): segmentos binários `.nse` (spikes/snippets) e `.nss` (estimulação com zone map de segurança Shannon), `electrode_health`, `device_telemetry`, `phosphene_map`, `psychophysics_trials`, `streams` multi-taxa
+- [ ] Import/export **BIDS (EEG/iEEG)** e **NWB** (planejado para v0.6.0)
 
-## Fase 4 — SQL & rede
-- [x] Apache DataFusion (feature `datafusion`, crate `neuralsgbd-datafusion`): tabelas do catálogo
-      (JOIN longitudinal em SQL), provedor `signal` (scan de segmentos) e `signal_windows`
-      (DSP pushdown com pruning+bandpower). Binário com a feature: ~73 MB (padrão segue 4.5 MB)
-- [x] UDAFs `bandpower` e `car_mean` (GroupsAccumulator p/ window) no DataFusion —
-      RE_REFERENCE = `v - car_mean(v) OVER (PARTITION BY session,segment,sample)`, provado (média CAR = 0)
-- [x] Apache Arrow Flight SQL: servidor `nsdb flight` + cliente de teste (`examples/flight_client.rs`, 2 linhas ✔)
-- [x] pgwire: servidor `nsdb pgwire` somente-leitura com simple **e extended** query protocol (provado com `psql \bind` + parâmetros tipados); metadados Flight SQL idem. Pendente: `PREPARE` via simple query (stateless) e prepared statements Flight
-- [x] Consulta-alvo executável via SQL (`signal_windows`+JOINs+UDAFs) e forma literal
-      `SIGNAL_WINDOWS('sess', duration=>'4s', step=>'2s')` via tradução na camada SQL
-      (DataFusion 44 sem UDTF estável; tradução vale p/ SQL, Flight e pgwire)
+## Fase 4 — SQL, Tempo Real & SDK Python (v0.2–v0.3) ✅
+- [x] Apache DataFusion (`--features datafusion`): todas as tabelas do catálogo (incluindo Neuralink), `signal`, `signal_windows`, UDAFs `bandpower` e `car_mean`, filter pushdown + streaming
+- [x] Apache Arrow Flight SQL (`nsdb flight`) + live `SUBSCRIBE <session>` + WebSocket RFC 6455 (`/api/ws/live`)
+- [x] pgwire (`nsdb pgwire`) com simple e extended query protocol
+- [x] Python SDK via PyO3/Maturin (`python/`): dicts nativos, NumPy, `SessionWriter`, `to_arrow()`, `to_mne()`, `pack`/`unpack`, `create_api_key`/`audit_log`, wheels pré-compiladas Linux/macOS universal2/Windows
 
-## Fase 5 — Benchmarks & otimização
-- [~] Benchmarks executados: nsdb vs EDF cru, DuckDB, PostgreSQL 18 e TimescaleDB (`scripts/bench_compare*.py`); vs Zarr pendente
-- [x] SIMD AVX2 em delta_encode/somas de channel_stats (fallback escalar; 7.3× no delta); NEON/FFT vetorizada pendentes
-- [x] io_uring (Linux) no WAL atrás da feature `io-uring` (fallback std automático; provado E2E)
-- [x] HNSW cross-window (`nsdb similar`, hnsw_rs sobre bandpower); cross-subject/multi-sessão pendente
-- [x] Python SDK via PyO3/Maturin (`python/`, provado no CPython 3.14)
+## Fase 5 — Benchmarks & Otimização ✅/🚧
+- [x] SIMD AVX2 (`delta_encode`, `delta_decode`, `sums`) + **ARM NEON** (`delta_encode_neon`, `sums_neon`) + `realfft` SIMD (~20× na FFT)
+- [x] `io_uring` (Linux) no WAL (`--features io-uring`, fallback std automático)
+- [x] HNSW cross-window e **cross-subject persistido** (`nsdb similar-all`)
+- [~] Benchmarks executados vs EDF cru, DuckDB, PostgreSQL 18 e TimescaleDB (`docs/BENCHMARKS.md`); vs Zarr/NWB pendente (v0.6.0)
 
-## Escala / Cluster-2 (desenho em `docs/SCALE_DESIGN.md`)
-- [x] Sharding intra-sessão local: header `shard_index/count`, ingest fatiado (`--shards N`), janelas mescladas no `query-windows`
-- [ ] Placement distribuído por shard (gravar direto no nó dono do shard) — hoje a replicação copia todos os shards
-- [ ] Raft do catálogo (openraft) + descoberta/gossip + failover de escrita + replicação de WAL
+## Fase 6 — Produção, Segurança & Operação (v0.5.0) ✅
+- [x] **Segurança clínica/RBAC:** `api_keys` (hash SHA-256 + `read`/`ingest`/`admin`), enforcement em `nsdb serve` (`--require-auth`, `--api-key`, `Authorization: Bearer`, `X-API-Key`, `?token=`), trilha de auditoria `audit_log` append-only com triggers anti-UPDATE/DELETE
+- [x] **TLS nativo (HTTPS/WSS):** `--features tls` (`rustls` + `--tls-cert` + `--tls-key`)
+- [x] **Container em arquivo único `.nsdb` (`NSDB1`):** `nsdb pack` / `unpack` / `inspect-archive` com Zstd adaptativo + CRC32 + proteção contra path traversal
+- [x] **Backup incremental, restore & retenção:** `nsdb backup --incremental`, `nsdb restore` (arquivo `.nsdb` ou diretório), `nsdb retention --keep-sessions/--keep-days [--dry-run]`
+- [x] **Distribuição multiplataforma:** instaladores 1-linha (`install.sh`/`install.ps1`), Homebrew/Scoop, Linux estático `musl`, macOS ARM64 + Intel x86_64, Windows x86_64, Python wheels universal2
 
-## Produto / operação (pendentes)
-- [ ] Validação com hardware físico (OpenBCI/BLE/LSL de fabricante) — tudo simulado nos protocolos reais até aqui
-- [ ] Banco em arquivo único `.nsdb`; auth/TLS (hoje localhost/trust); backup incremental/PITR; retenção
-- [ ] Binário macOS Intel (runner aposentado — build local); binário Linux musl totalmente estático
-- [ ] Fuzz/soak tests (parsers EDF/WAL sob corrupção contínua)
+## Fase 7 — Escala / Cluster-2 HA (v0.7.0, desenho em `docs/SCALE_DESIGN.md`)
+- [x] Sharding intra-sessão local + replicação binária paralela + `replicate-sharded`
+- [ ] Placement distribuído na ingestão (gravar direto no nó dono do shard)
+- [ ] Raft do catálogo (`openraft`) + descoberta/gossip + failover de escrita + replicação de WAL
 
-## Critério de pronto por fase
-Código + testes automatizados + benchmark reproduzível commitado em `benches/`
-(`cargo bench` ou `nsdb bench`). Nenhuma fase começa sem a anterior verde.
+## Fase 8 — GA & Endurecimento (v1.0.0)
+- [ ] Fuzz/soak tests contínuos (parsers EDF/BDF/WAL/`.nsg`/`.nse`/`.nss`/`.nsdb` sob corrupção)
+- [ ] Publicação oficial em PyPI (`pip install neuralsgbd`), crates.io, Homebrew tap e Scoop bucket
+- [ ] Validação com hardware físico (OpenBCI/BLE/LSL de fabricante) + congelamento SemVer 1.x dos formatos

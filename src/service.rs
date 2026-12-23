@@ -2914,3 +2914,307 @@ pub fn similar_cross_subject(
         })
         .collect())
 }
+
+// ---------------- v0.5.0: Arquivo único .nsdb, Backup Incremental, Restore, Retenção ----------------
+
+/// Empacota o banco inteiro em um único arquivo `.nsdb` portátil com CRC32 + Zstd.
+pub fn pack_db(db: &Path, out_file: &Path) -> Result<neuralsgbd_storage::ArchiveReport> {
+    let tmp_cat = std::env::temp_dir().join(format!(
+        "nsdb_pack_cat_{}_{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let catalog = Catalog::open(db).context("abrir catálogo para pack")?;
+    catalog.backup_to(&tmp_cat)?;
+    let _ = catalog.append_audit(
+        "local",
+        "admin",
+        "ops.pack",
+        &out_file.display().to_string(),
+        "ok",
+        "{}",
+    );
+    drop(catalog);
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push(("catalog.sqlite".into(), std::fs::read(&tmp_cat)?));
+    let _ = std::fs::remove_file(&tmp_cat);
+
+    for sub in ["wal", "segments", "indices"] {
+        let dir = db.join(sub);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut items: Vec<_> = rd.flatten().collect();
+            items.sort_by_key(|e| e.file_name());
+            for e in items {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal") {
+                    continue;
+                }
+                let rel = format!("{sub}/{name}");
+                entries.push((rel, std::fs::read(&p)?));
+            }
+        }
+    }
+    let rep = neuralsgbd_storage::pack_archive(&entries, out_file)?;
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct RestoreReport {
+    pub source: String,
+    pub dest: String,
+    pub mode: String,
+    pub files: usize,
+    pub verified: HashMap<String, String>,
+}
+
+/// Extrai um container `.nsdb` para `dest` e valida integridade CRC32 de todos os WALs/segmentos.
+pub fn unpack_db(archive_file: &Path, dest: &Path) -> Result<RestoreReport> {
+    if dest.exists() && std::fs::read_dir(dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
+        anyhow::bail!("destino já existe e não está vazio: {}", dest.display());
+    }
+    let rep = neuralsgbd_storage::unpack_archive(archive_file, dest)?;
+    let verified = verify_db(dest)?;
+    Ok(RestoreReport {
+        source: archive_file.display().to_string(),
+        dest: dest.display().to_string(),
+        mode: "nsdb-archive".into(),
+        files: rep.files,
+        verified,
+    })
+}
+
+pub fn inspect_nsdb(archive_file: &Path) -> Result<neuralsgbd_storage::ArchiveReport> {
+    Ok(neuralsgbd_storage::inspect_archive(archive_file)?)
+}
+
+#[allow(dead_code)]
+pub fn parse_role(role: &str) -> Result<neuralsgbd_catalog::Role> {
+    neuralsgbd_catalog::Role::parse(role)
+        .with_context(|| format!("papel inválido: {role} (use read | ingest | admin)"))
+}
+
+#[derive(Debug, Serialize)]
+pub struct IncrementalBackupReport {
+    pub mode: String,
+    pub dest: String,
+    pub files_copied: usize,
+    pub files_skipped: usize,
+    pub bytes_copied: u64,
+    pub verified: HashMap<String, String>,
+}
+
+/// Backup consistente incremental (ou completo se `dest` ainda não existir):
+/// atualiza `catalog.sqlite` atomicamente via `VACUUM INTO` + rename, e copia
+/// somente arquivos novos ou modificados em `wal/`, `segments/` e `indices/`.
+pub fn backup_db_incremental(db: &Path, dest: &Path) -> Result<IncrementalBackupReport> {
+    use std::io::Write;
+    let is_incremental = dest.join("catalog.sqlite").exists();
+    std::fs::create_dir_all(dest).context("criar diretório de backup")?;
+
+    let catalog = Catalog::open(db).context("abrir catálogo origem")?;
+    let tmp_cat = dest.join("catalog.sqlite.tmp");
+    catalog.backup_to(&tmp_cat)?;
+    std::fs::rename(&tmp_cat, dest.join("catalog.sqlite"))?;
+    let _ = catalog.append_audit(
+        "local",
+        "admin",
+        if is_incremental { "ops.backup_incremental" } else { "ops.backup_full" },
+        &dest.display().to_string(),
+        "ok",
+        "{}",
+    );
+    drop(catalog);
+
+    let mut files_copied = 1usize;
+    let mut files_skipped = 0usize;
+    let mut bytes_copied = std::fs::metadata(dest.join("catalog.sqlite"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    for sub in ["wal", "segments", "indices"] {
+        let src = db.join(sub);
+        let dst = dest.join(sub);
+        if !src.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(&dst)?;
+        if let Ok(entries) = std::fs::read_dir(&src) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal") {
+                    continue;
+                }
+                let target = dst.join(&name);
+                let src_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let immutable = name.ends_with(".nsg") || name.ends_with(".nse") || name.ends_with(".nss");
+                if is_incremental && immutable && target.exists() {
+                    if std::fs::metadata(&target).map(|m| m.len()).unwrap_or(u64::MAX) == src_len {
+                        files_skipped += 1;
+                        continue;
+                    }
+                }
+                let bytes = std::fs::read(&p)?;
+                let mut f = std::fs::File::create(&target)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                files_copied += 1;
+                bytes_copied += bytes.len() as u64;
+            }
+        }
+    }
+    let verified = verify_db(dest)?;
+    Ok(IncrementalBackupReport {
+        mode: if is_incremental { "incremental".into() } else { "full".into() },
+        dest: dest.display().to_string(),
+        files_copied,
+        files_skipped,
+        bytes_copied,
+        verified,
+    })
+}
+
+/// Restaura um banco a partir de um arquivo `.nsdb` OU de um diretório de backup.
+pub fn restore_db(from: &Path, dest: &Path) -> Result<RestoreReport> {
+    if from.is_file() {
+        return unpack_db(from, dest);
+    }
+    if !from.is_dir() {
+        anyhow::bail!("origem de restore não encontrada: {}", from.display());
+    }
+    let rep = backup_db_incremental(from, dest)?;
+    Ok(RestoreReport {
+        source: from.display().to_string(),
+        dest: dest.display().to_string(),
+        mode: "directory".into(),
+        files: rep.files_copied,
+        verified: rep.verified,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetentionReport {
+    pub dry_run: bool,
+    pub sessions_evaluated: usize,
+    pub sessions_pruned: Vec<String>,
+    pub files_removed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+/// Política de retenção: mantém as `keep_sessions` sessões mais recentes
+/// (ou sessões dentro de `keep_days` dias quando informado). Remove arquivos
+/// de segmento/WAL expirados preservando anotações/auditoria append-only.
+pub fn apply_retention(
+    db: &Path,
+    keep_sessions: Option<usize>,
+    keep_days: Option<u64>,
+    dry_run: bool,
+) -> Result<RetentionReport> {
+    let catalog = Catalog::open(db)?;
+    let mut sessions = catalog.list_sessions()?;
+    let total = sessions.len();
+    // Ordena da mais recente para a mais antiga por `started_at` (ISO-8601)
+    sessions.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+
+    let cutoff_iso = keep_days.map(|days| {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().saturating_sub(days * 86_400))
+            .unwrap_or(0);
+        unix_secs_to_iso(secs)
+    });
+
+    let mut to_prune = Vec::new();
+    for (idx, s) in sessions.iter().enumerate() {
+        let over_count = keep_sessions.map(|k| idx >= k).unwrap_or(false);
+        let over_age = cutoff_iso
+            .as_ref()
+            .map(|c| !s.started_at.is_empty() && s.started_at.as_str() < c.as_str())
+            .unwrap_or(false);
+        if over_count || over_age {
+            to_prune.push(s.session_id.clone());
+        }
+    }
+
+    let mut files_removed = 0usize;
+    let mut bytes_reclaimed = 0u64;
+    for sid in &to_prune {
+        let segs = catalog.list_segments(Some(sid))?;
+        let evs = catalog.list_event_segments(Some(sid), None)?;
+        let mut rels: Vec<String> = segs.into_iter().map(|s| s.path).collect();
+        rels.extend(evs.into_iter().map(|e| e.path));
+        for rel in &rels {
+            let p = resolve_segment_path(db, rel);
+            if let Ok(m) = std::fs::metadata(&p) {
+                bytes_reclaimed += m.len();
+                files_removed += 1;
+                if !dry_run {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        let wal = wal_dir(db).join(format!("{sid}.wal"));
+        if let Ok(m) = std::fs::metadata(&wal) {
+            bytes_reclaimed += m.len();
+            files_removed += 1;
+            if !dry_run {
+                let _ = std::fs::remove_file(&wal);
+            }
+        }
+        if !dry_run {
+            let _ = catalog.prune_session_segments(sid)?;
+        }
+    }
+    if !dry_run && !to_prune.is_empty() {
+        let _ = catalog.append_audit(
+            "local",
+            "admin",
+            "ops.retention",
+            &format!("{} sessions", to_prune.len()),
+            "ok",
+            &serde_json::json!({
+                "sessions_pruned": to_prune,
+                "files_removed": files_removed,
+                "bytes_reclaimed": bytes_reclaimed,
+            })
+            .to_string(),
+        );
+    }
+    Ok(RetentionReport {
+        dry_run,
+        sessions_evaluated: total,
+        sessions_pruned: to_prune,
+        files_removed,
+        bytes_reclaimed,
+    })
+}
+
+fn unix_secs_to_iso(secs: u64) -> String {
+    // Algoritmo de Howard Hinnant para civil-from-days (UTC, zero dependências).
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
