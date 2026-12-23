@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-catalog"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-connectors"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "neuralsgbd-core",
  "neuralsgbd-dsp",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-dsp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "neuralsgbd-core",
  "realfft",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-python"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "neuralsgbd",
  "neuralsgbd-core",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-storage"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crc32fast",
  "hnsw_rs",
