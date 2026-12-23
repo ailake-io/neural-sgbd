@@ -547,6 +547,7 @@ fn handle(state: ServerState, mut stream: ConnStream) -> Result<()> {
                     || state.static_admin_key.is_some()
                     || cat.has_active_api_keys().unwrap_or(false);
                 if let Some(o) = v.as_object_mut() {
+                    o.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
                     o.insert("node_id".into(), json!(node_id));
                     o.insert("peers".into(), json!(peers));
                     o.insert("auth_enabled".into(), json!(auth_enabled));

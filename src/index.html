@@ -49,7 +49,7 @@
 <body>
 <header>
   <div>
-    <h1>🧠 Neural-SGBD <span class="badge" id="hdrBadges">v0.5.0</span></h1>
+    <h1>🧠 Neural-SGBD <span class="badge" id="hdrBadges">v…</span></h1>
     <div class="sub">SGBD nativo para neurodados/BCI · Neuralink N1 &amp; Blindsight · console visual</div>
   </div>
   <div class="row" style="margin-left:auto">
@@ -291,7 +291,8 @@ async function loadStatus(){
   const badges=[];
   if(s.auth_enabled)badges.push('RBAC');
   if(s.tls_enabled)badges.push('TLS');
-  $('hdrBadges').textContent='v0.5.0'+(badges.length?' · '+badges.join('+'):'');
+  const ver=s.version?'v'+s.version:'v0.5.1';
+  $('hdrBadges').textContent=ver+(badges.length?' · '+badges.join('+'):'');
   $('cards').innerHTML=[['Sujeitos',s.subjects],['Sessões',s.sessions],['Segmentos',s.segments],
     ['Arquivos WAL',s.wal_files],['WAL (MB)',fmt(s.wal_bytes/1048576,2)],['Segmentos (MB)',fmt(s.segment_bytes/1048576,2)]]
     .map(([l,v])=>`<div class="card"><b>${v}</b><span>${l}</span></div>`).join('');
