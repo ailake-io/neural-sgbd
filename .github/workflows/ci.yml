@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: test (${{ matrix.os }})
@@ -15,30 +19,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        # macos-15-intel evita a fila/timeout do pool macos-arm64 do GitHub Actions
+        # e valida também a compilação ARM64 (NEON) via cross-check abaixo.
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Dependências Linux (libzstd)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libzstd-dev pkg-config
-
-      - name: Dependências macOS (libzstd)
-        if: runner.os == 'macOS'
-        run: |
-          brew install zstd pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix zstd)/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
-
-      - name: Dependências Windows (libzstd via vcpkg)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          vcpkg install zstd:x64-windows
-          echo "PKG_CONFIG_PATH=$VCPKG_INSTALLATION_ROOT/installed/x64-windows/lib/pkgconfig" >> "$GITHUB_ENV"
-
       - name: Testes (workspace)
         run: cargo test --workspace
+
+      - name: Cross-check Apple Silicon (aarch64-apple-darwin / ARM NEON)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --workspace --target aarch64-apple-darwin
 
       - name: Smoke E2E (ingest + verify)
         shell: bash

@@ -23,6 +23,10 @@ case "$OS:$ARCH" in
     ASSET_PRIMARY="nsdb-macos-arm64"
     ASSET_FALLBACK=""
     ;;
+  Darwin:x86_64)
+    ASSET_PRIMARY="nsdb-macos-x86_64"
+    ASSET_FALLBACK=""
+    ;;
   *)
     echo "Plataforma $OS/$ARCH sem binário pré-compilado." >&2
     echo "Compile localmente com: cargo install --git https://github.com/$REPO.git" >&2
