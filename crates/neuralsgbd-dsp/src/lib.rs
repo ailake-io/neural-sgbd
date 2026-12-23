@@ -131,6 +131,7 @@ unsafe fn sums_neon(samples: &[i16]) -> (f64, f64) {
     (sum, sumsq)
 }
 
+#[allow(dead_code)]
 fn sums_scalar(samples: &[i16]) -> (f64, f64) {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut q0, mut q1, mut q2, mut q3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
