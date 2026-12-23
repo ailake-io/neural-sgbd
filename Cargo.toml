@@ -19,7 +19,7 @@ io-uring = ["neuralsgbd-storage/io-uring"]
 datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "dep:tokio"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "SGBD nativo para neurodados e BCI — motor HTAP multi-modal"
