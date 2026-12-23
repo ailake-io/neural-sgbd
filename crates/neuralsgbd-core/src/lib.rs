@@ -66,6 +66,10 @@ pub struct SignalChunk {
     pub channel_names: Vec<String>,
     /// Canais ausentes neste chunk (bitmap nominal; vazio = nenhum).
     pub missing_channels: Vec<String>,
+    /// Escala física por canal (µV por unidade i16; vazio = 1.0 em todos os canais).
+    pub channel_scales: Vec<f32>,
+    /// Offset físico por canal (µV em i16 == 0; vazio = 0.0 em todos os canais).
+    pub channel_offsets: Vec<f32>,
     /// Índice/total de shards intra-sessão (0/1 = sem sharding).
     pub shard_index: u32,
     pub shard_count: u32,
@@ -95,6 +99,24 @@ impl SignalChunk {
         &self.data[channel * s..(channel + 1) * s]
     }
 
+    /// Fator de escala física (µV/unidade i16) do canal; padrão `1.0`.
+    pub fn scale_of(&self, channel: usize) -> f32 {
+        self.channel_scales.get(channel).copied().filter(|&s| s > 0.0).unwrap_or(1.0)
+    }
+
+    /// Offset físico (µV) do canal; padrão `0.0`.
+    pub fn offset_of(&self, channel: usize) -> f32 {
+        self.channel_offsets.get(channel).copied().unwrap_or(0.0)
+    }
+
+    /// Amostras do canal convertidas para valores físicos (`f32` em µV):
+    /// `uv = raw_i16 * scale + offset`.
+    pub fn channel_uv(&self, channel: usize) -> Vec<f32> {
+        let scale = self.scale_of(channel);
+        let offset = self.offset_of(channel);
+        self.channel(channel).iter().map(|&x| x as f32 * scale + offset).collect()
+    }
+
     pub fn raw_bytes(&self) -> usize {
         self.data.len() * 2
     }
@@ -117,6 +139,8 @@ impl SignalChunk {
             session_id: self.session_id.clone(),
             channel_names: self.channel_names.clone(),
             missing_channels: self.missing_channels.clone(),
+            channel_scales: self.channel_scales.clone(),
+            channel_offsets: self.channel_offsets.clone(),
             shard_index: self.shard_index,
             shard_count: self.shard_count,
             sample_rate_hz: self.sample_rate_hz,
@@ -127,6 +151,41 @@ impl SignalChunk {
             data,
         })
     }
+}
+
+/// Quantiza um canal em valores físicos (`f32` em µV/mV) para `i16` preservando
+/// toda a faixa dinâmica de 16 bits, retornando `(amostras_i16, scale, offset)`.
+/// Reconstrução: `x_phys ≈ i16 * scale + offset`.
+pub fn quantize_channel_f32(samples: &[f32]) -> (Vec<i16>, f32, f32) {
+    if samples.is_empty() {
+        return (Vec::new(), 1.0, 0.0);
+    }
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &x in samples {
+        if x.is_finite() {
+            if x < min_v { min_v = x; }
+            if x > max_v { max_v = x; }
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
+        return (vec![0i16; samples.len()], 1.0, 0.0);
+    }
+    let span = (max_v - min_v) as f64;
+    let offset = ((max_v as f64 + min_v as f64) * 0.5) as f32;
+    if span <= 1e-12 {
+        return (vec![0i16; samples.len()], 1.0, offset);
+    }
+    // Usa ±32000 (abaixo do limiar de clipping 32760) p/ não disparar falso clipping.
+    let scale = (span / 64000.0) as f32;
+    let inv = 1.0 / scale as f64;
+    let quantized: Vec<i16> = samples
+        .iter()
+        .map(|&x| {
+            let v = if x.is_finite() { ((x as f64 - offset as f64) * inv).round() } else { 0.0 };
+            v.clamp(-32000.0, 32000.0) as i16
+        })
+        .collect();
+    (quantized, scale, offset)
 }
 
 /// Relógio duplo: converte tempo do dispositivo para o tempo de ingestão.
@@ -250,6 +309,8 @@ mod tests {
             session_id: "s1".into(),
             channel_names: vec!["A".into(), "B".into()],
             missing_channels: Vec::new(),
+            channel_scales: Vec::new(),
+            channel_offsets: Vec::new(),
             shard_index: 0,
             shard_count: 1,
             sample_rate_hz: 1000.0,
@@ -262,5 +323,16 @@ mod tests {
         assert_eq!(w.channel(0), &[1, 2]);
         assert_eq!(w.channel(1), &[11, 12]);
         assert!(chunk.slice_samples(3, 2).is_err());
+    }
+
+    #[test]
+    fn quantize_preserva_sub_uv_e_mv() {
+        // Sub-microvolt EEG (0.001..0.5 µV)
+        let sub_uv: Vec<f32> = (0..100).map(|i| 0.005 * i as f32).collect();
+        let (q, sc, off) = quantize_channel_f32(&sub_uv);
+        for (orig, &raw) in sub_uv.iter().zip(q.iter()) {
+            let back = raw as f32 * sc + off;
+            assert!((orig - back).abs() < 1e-4, "orig={orig} back={back}");
+        }
     }
 }

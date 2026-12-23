@@ -322,6 +322,27 @@ impl Catalog {
         Ok(())
     }
 
+    /// Insere/atualiza eletrodos em transação única (evita N commits no SQLite).
+    pub fn add_electrodes_batch(&self, rig_id: &str, electrodes: &[(&str, f64, f64, f64, &str)]) -> Result<()> {
+        if electrodes.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT OR REPLACE INTO electrodes(rig_id,channel_name,x_m,y_m,z_m,ref_original) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            for &(channel, x, y, z, ref_original) in electrodes {
+                stmt.execute(params![rig_id, channel, x, y, z, ref_original])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => { self.conn.execute_batch("COMMIT")?; Ok(()) }
+            Err(e) => { let _ = self.conn.execute_batch("ROLLBACK"); Err(e) }
+        }
+    }
+
     // ---------- unidades / spikes / pulsos de estimulação (protocolo ensemble) ----------
     pub fn create_unit(&self, u: &UnitRow) -> Result<()> {
         self.conn.execute(
@@ -355,20 +376,33 @@ impl Catalog {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_all_units(&self) -> Result<Vec<UnitRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT unit_id,session_id,channel_name,area,waveform_json,sorting_quality FROM units ORDER BY session_id, channel_name, unit_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(UnitRow {
+                unit_id: r.get(0)?, session_id: r.get(1)?, channel_name: r.get(2)?,
+                area: r.get(3)?, waveform_json: r.get(4)?, sorting_quality: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// Insere spikes em transação única (lote de um sorter offline ou janela ao vivo).
     pub fn add_spikes(&self, unit_id: &str, device_ts_ns: &[i64], ingest_ts_ns: &[i64]) -> Result<usize> {
         if device_ts_ns.len() != ingest_ts_ns.len() {
             return Err(CatalogError::NotFound("device/ingest timestamps com comprimentos divergentes".into()));
         }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|t| t.as_nanos()).unwrap_or(0);
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT INTO spikes(spike_id,unit_id,device_ts_ns,ingest_ts_ns) VALUES(?1,?2,?3,?4)",
+            )?;
             for (i, (&d, &g)) in device_ts_ns.iter().zip(ingest_ts_ns.iter()).enumerate() {
-                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map(|t| t.as_nanos()).unwrap_or(0);
-                self.conn.execute(
-                    "INSERT INTO spikes(spike_id,unit_id,device_ts_ns,ingest_ts_ns) VALUES(?1,?2,?3,?4)",
-                    params![format!("spk-{unit_id}-{stamp}-{i}"), unit_id, d, g],
-                )?;
+                stmt.execute(params![format!("spk-{unit_id}-{stamp}-{i}"), unit_id, d, g])?;
             }
             Ok(())
         })();
@@ -411,6 +445,21 @@ impl Catalog {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_all_pulses(&self) -> Result<Vec<PulseRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pulse_id,session_id,device_ts_ns,ingest_ts_ns,channel_name,amplitude_uA,freq_hz,width_ms,payload_json
+             FROM stimulation_pulses ORDER BY session_id, device_ts_ns",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PulseRow {
+                pulse_id: r.get(0)?, session_id: r.get(1)?, device_ts_ns: r.get(2)?,
+                ingest_ts_ns: r.get(3)?, channel_name: r.get(4)?, amplitude_ua: r.get(5)?,
+                freq_hz: r.get(6)?, width_ms: r.get(7)?, payload_json: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     // ---------- registry de decodificadores ----------
     pub fn register_decoder(&self, d: &DecoderRow) -> Result<()> {
         self.conn.execute(
@@ -436,7 +485,7 @@ impl Catalog {
     pub fn create_session(&self, s: &SessionRow, clock_json: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO sessions(session_id,subject_id,rig_id,protocol,started_at,sample_rate_hz,clock_json)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             VALUES(?1,?2,?3,?4,COALESCE(NULLIF(?5,''), datetime('now')),?6,?7)
              ON CONFLICT(session_id) DO UPDATE SET subject_id=excluded.subject_id,
                rig_id=excluded.rig_id, sample_rate_hz=excluded.sample_rate_hz",
             params![s.session_id, s.subject_id, s.rig_id, s.protocol, s.started_at, s.sample_rate_hz, clock_json],
@@ -461,7 +510,7 @@ impl Catalog {
     pub fn add_assessment(&self, a: &Assessment) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO assessments(assessment_id,subject_id,scale,score,assessed_at,metadata_json)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+             VALUES(?1,?2,?3,?4,COALESCE(NULLIF(?5,''), datetime('now')),?6)",
             params![a.assessment_id, a.subject_id, a.scale, a.score, a.assessed_at, a.metadata_json],
         )?;
         Ok(())
@@ -507,6 +556,43 @@ impl Catalog {
             params![a.annotation_id, a.session_id, a.device_ts_ns, a.ingest_ts_ns, a.kind, a.payload_json, version, a.supersedes_id],
         )?;
         Ok(version)
+    }
+
+    /// Insere lote de anotações em transação única (ex.: importação EDF TAL).
+    pub fn add_annotations_batch(&self, annotations: &[Annotation]) -> Result<usize> {
+        if annotations.is_empty() {
+            return Ok(0);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            let mut insert_stmt = self.conn.prepare_cached(
+                "INSERT INTO annotations(annotation_id,session_id,device_ts_ns,ingest_ts_ns,kind,payload_json,version,supersedes_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            let mut ver_stmt = self.conn.prepare_cached(
+                "SELECT version FROM annotations WHERE annotation_id=?1",
+            )?;
+            for a in annotations {
+                let version = match &a.supersedes_id {
+                    None => 1,
+                    Some(prev) => {
+                        let prev_version: i64 = ver_stmt
+                            .query_row(params![prev], |r| r.get(0))
+                            .map_err(|_| CatalogError::NotFound(format!("anotação {prev}")))?;
+                        prev_version + 1
+                    }
+                };
+                insert_stmt.execute(params![
+                    a.annotation_id, a.session_id, a.device_ts_ns, a.ingest_ts_ns,
+                    a.kind, a.payload_json, version, a.supersedes_id
+                ])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => { self.conn.execute_batch("COMMIT")?; Ok(annotations.len()) }
+            Err(e) => { let _ = self.conn.execute_batch("ROLLBACK"); Err(e) }
+        }
     }
 
     pub fn list_annotations(&self, session_id: &str) -> Result<Vec<Annotation>> {
@@ -619,6 +705,11 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn delete_segment(&self, segment_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM segments WHERE segment_id=?1", params![segment_id])?;
+        Ok(())
+    }
+
     pub fn counts(&self) -> Result<(i64, i64, i64)> {
         let q = |t: &str| -> Result<i64> {
             Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0))?)
@@ -721,5 +812,41 @@ mod tests {
         }).unwrap();
         assert!(c.conn.execute("UPDATE annotations SET kind='x'", []).is_err());
         assert!(c.conn.execute("DELETE FROM annotations", []).is_err());
+    }
+
+    #[test]
+    fn datas_vazias_usam_default_e_batch_inserts() {
+        let c = Catalog::open_in_memory().unwrap();
+        c.upsert_subject("S99", "S99", "TEST").unwrap();
+        c.upsert_rig("rig99", "Rig", "{}").unwrap();
+        c.add_electrodes_batch("rig99", &[("Fp1", 0.0, 0.0, 0.0, "ref"), ("Fp2", 0.0, 0.0, 0.0, "ref")]).unwrap();
+        c.create_session(&SessionRow {
+            session_id: "sess99".into(), subject_id: "S99".into(), rig_id: "rig99".into(),
+            protocol: "TEST".into(), started_at: String::new(), sample_rate_hz: 250.0,
+        }, "{}").unwrap();
+        let sessions = c.list_sessions().unwrap();
+        assert!(!sessions[0].started_at.is_empty(), "started_at vazio deveria receber datetime('now')");
+
+        c.add_assessment(&Assessment {
+            assessment_id: "as99".into(), subject_id: "S99".into(), scale: "ASIA".into(),
+            score: Some(80.0), assessed_at: String::new(), metadata_json: "{}".into(),
+        }).unwrap();
+        let assesses = c.list_assessments(Some("S99")).unwrap();
+        assert!(!assesses[0].assessed_at.is_empty(), "assessed_at vazio deveria receber datetime('now')");
+
+        let n = c.add_annotations_batch(&[
+            Annotation {
+                annotation_id: "b1".into(), session_id: "sess99".into(), device_ts_ns: 10,
+                ingest_ts_ns: 12, kind: "cue".into(), payload_json: "{}".into(), version: 0, supersedes_id: None,
+            },
+            Annotation {
+                annotation_id: "b2".into(), session_id: "sess99".into(), device_ts_ns: 10,
+                ingest_ts_ns: 15, kind: "cue".into(), payload_json: "{}".into(), version: 0, supersedes_id: Some("b1".into()),
+            },
+        ]).unwrap();
+        assert_eq!(n, 2);
+        let anns = c.list_annotations("sess99").unwrap();
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[1].version, 2);
     }
 }

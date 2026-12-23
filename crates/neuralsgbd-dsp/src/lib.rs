@@ -1,11 +1,15 @@
 //! DSP vetorizável do motor: estatísticas por canal, bandpower espectral,
 //! re-referenciamento CAR e janelas deslizantes (`SIGNAL_WINDOWS`).
 //!
-//! Sem dependências externas de FFT de propósito no MVP: FFT radix-2 própria
-//! (Hann + zero-pad) bastando para sketches de banda. Trocar por `rustfft`/SIMD
-//! é localizado porque a API pública não muda (Fase 5).
+//! Usa Real-to-Complex FFT (`realfft`/`rustfft` com SIMD automático) com cache
+//! thread-local de planos, janelas de Hann e buffers de scratch (zero alocação
+//! em regime estacionário).
 
 use neuralsgbd_core::ChannelStats;
+use realfft::{num_complex::Complex, RealFftPlanner, RealToComplex};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Bandas do esboço espectral: [delta, theta, alpha/mu, beta, gamma] em Hz.
 pub const BANDS_HZ: [(f64, f64); 5] =
@@ -68,11 +72,16 @@ unsafe fn sums_avx2(samples: &[i16]) -> (f64, f64) {
     (sum, sumsq)
 }
 
-/// Estatísticas completas (zone map) de um canal.
-pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
-    if samples.is_empty() || sample_rate_hz <= 0.0 {
-        return ChannelStats::default();
-    }
+/// Estatísticas de janela (sem Goertzel 50/60 Hz, que não entra no resumo de janela).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowChannelStats {
+    pub rms: f64,
+    pub clipping_ratio: f64,
+    pub flatline: bool,
+    pub bandpower: [f64; 5],
+}
+
+fn base_channel_metrics(samples: &[i16], sample_rate_hz: f64) -> (f64, i32, f64, bool, Vec<f32>, f64) {
     let n = samples.len() as f64;
     // Somas (Σx, Σx²): AVX2 quando disponível (i16→f64 vetorizado, 2 lanes),
     // senão 4 acumuladores escalares parciais (determinístico).
@@ -98,18 +107,79 @@ pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
     let rms = (sumsq / n - mean * mean).max(0.0).sqrt();
     // flatline: sem variação alguma (sinal morto / cabo desconectado)
     let flatline = max == min;
-    // Esboço espectral + ruído de linha: sobre no máx. 8192 amostras espaçadas
-    // por igual em blocos grandes (zone map é resumo heurístico do bloco;
-    // RMS/clipping acima usam o bloco inteiro). A taxa efetiva cai pelo stride,
-    // preservando a duração e as frequências.
+    // Esboço espectral: sobre no máx. 8192 amostras espaçadas por igual em
+    // blocos grandes (RMS/clipping acima usam o bloco inteiro).
     const SKETCH_MAX: usize = 8192;
     let stride = (samples.len() / SKETCH_MAX).max(1);
     let sketch: Vec<f32> = samples.iter().step_by(stride).map(|&x| x as f32).collect();
     let sketch_rate = sample_rate_hz / stride as f64;
+    (rms, max - min, clipped as f64 / n, flatline, sketch, sketch_rate)
+}
+
+/// Estatísticas leves para `SIGNAL_WINDOWS`: omite as duas passadas Goertzel
+/// de ruído de linha 50/60 Hz que não são usadas em `WindowSummary`.
+pub fn window_channel_stats(samples: &[i16], sample_rate_hz: f64) -> WindowChannelStats {
+    if samples.is_empty() || sample_rate_hz <= 0.0 {
+        return WindowChannelStats { rms: 0.0, clipping_ratio: 1.0, flatline: true, bandpower: [0.0; 5] };
+    }
+    let (rms, _p2p, clipping_ratio, flatline, sketch, sketch_rate) =
+        base_channel_metrics(samples, sample_rate_hz);
+    WindowChannelStats {
+        rms,
+        clipping_ratio,
+        flatline,
+        bandpower: bandpower_bands(&sketch, sketch_rate),
+    }
+}
+
+/// Estatísticas leves de janela diretamente sobre amostras `f32` (ex.: pós-CAR
+/// ou já convertidas para µV com escala física por canal).
+pub fn window_channel_stats_f32(samples: &[f32], sample_rate_hz: f64) -> WindowChannelStats {
+    if samples.is_empty() || sample_rate_hz <= 0.0 {
+        return WindowChannelStats { rms: 0.0, clipping_ratio: 1.0, flatline: true, bandpower: [0.0; 5] };
+    }
+    let n = samples.len() as f64;
+    let (mut sum, mut sumsq) = (0.0f64, 0.0f64);
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut clipped = 0usize;
+    for &x in samples {
+        let v = x as f64;
+        sum += v;
+        sumsq += v * v;
+        if x < min_v { min_v = x; }
+        if x > max_v { max_v = x; }
+        if x.abs() >= CLIPPING_THRESHOLD as f32 { clipped += 1; }
+    }
+    let mean = sum / n;
+    let rms = (sumsq / n - mean * mean).max(0.0).sqrt();
+    let flatline = (max_v - min_v).abs() <= 1e-9;
+    const SKETCH_MAX: usize = 8192;
+    let stride = (samples.len() / SKETCH_MAX).max(1);
+    let bp = if stride == 1 {
+        bandpower_bands(samples, sample_rate_hz)
+    } else {
+        let sketch: Vec<f32> = samples.iter().step_by(stride).copied().collect();
+        bandpower_bands(&sketch, sample_rate_hz / stride as f64)
+    };
+    WindowChannelStats {
+        rms,
+        clipping_ratio: clipped as f64 / n,
+        flatline,
+        bandpower: bp,
+    }
+}
+
+/// Estatísticas completas (zone map) de um canal.
+pub fn channel_stats(samples: &[i16], sample_rate_hz: f64) -> ChannelStats {
+    if samples.is_empty() || sample_rate_hz <= 0.0 {
+        return ChannelStats::default();
+    }
+    let (rms, peak_to_peak, clipping_ratio, flatline, sketch, sketch_rate) =
+        base_channel_metrics(samples, sample_rate_hz);
     ChannelStats {
         rms,
-        peak_to_peak: max - min,
-        clipping_ratio: clipped as f64 / n,
+        peak_to_peak,
+        clipping_ratio,
         flatline,
         line_noise_50_hz: goertzel_power_ratio(&sketch, sketch_rate, 50.0),
         line_noise_60_hz: goertzel_power_ratio(&sketch, sketch_rate, 60.0),
@@ -141,97 +211,124 @@ pub fn goertzel_power_ratio(samples: &[f32], sample_rate_hz: f64, freq_hz: f64) 
     power / (energy * samples.len() as f64)
 }
 
-/// Esboço de 5 bandas via FFT (Hann, zero-pad à próxima potência de 2).
+struct FftCache {
+    planner: RealFftPlanner<f32>,
+    plans: HashMap<usize, Arc<dyn RealToComplex<f32>>>,
+    hann: HashMap<usize, Vec<f32>>,
+    input: Vec<f32>,
+    spectrum: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+}
+
+impl FftCache {
+    fn new() -> Self {
+        Self {
+            planner: RealFftPlanner::new(),
+            plans: HashMap::new(),
+            hann: HashMap::new(),
+            input: Vec::new(),
+            spectrum: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Executa Real-FFT (Hann + zero-pad à próxima potência de 2 ≥ 2) reusando
+    /// planos e buffers thread-local, e invoca `f(spectrum, n, fft_size)`.
+    fn with_spectrum<R>(&mut self, samples: &[f32], f: impl FnOnce(&[Complex<f32>], usize, usize) -> R) -> R {
+        let n = samples.len();
+        if n <= 1 {
+            return f(&[], n, 1);
+        }
+        let size = n.next_power_of_two().max(2);
+        let plan = self
+            .plans
+            .entry(size)
+            .or_insert_with(|| self.planner.plan_fft_forward(size))
+            .clone();
+        let hann = self.hann.entry(n).or_insert_with(|| {
+            let k = 2.0 * std::f64::consts::PI / n as f64;
+            (0..n).map(|i| (0.5 - 0.5 * (k * i as f64).cos()) as f32).collect()
+        });
+
+        let mean = samples.iter().copied().sum::<f32>() / n as f32;
+        self.input.clear();
+        self.input.resize(size, 0.0);
+        for ((dst, &x), &w) in self.input[..n].iter_mut().zip(samples.iter()).zip(hann.iter()) {
+            *dst = (x - mean) * w;
+        }
+        let half = size / 2 + 1;
+        self.spectrum.resize(half, Complex::new(0.0, 0.0));
+        let scratch_len = plan.get_scratch_len();
+        if self.scratch.len() < scratch_len {
+            self.scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+        }
+        plan.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch[..scratch_len])
+            .expect("realfft tamanho/buffers válidos");
+        f(&self.spectrum[..half], n, size)
+    }
+}
+
+thread_local! {
+    static FFT_CACHE: RefCell<FftCache> = RefCell::new(FftCache::new());
+}
+
+/// Esboço de 5 bandas via Real-FFT (Hann, zero-pad à próxima potência de 2).
 /// Retorna potência (magnitude² somada nos bins da banda), escala em unidades².
 pub fn bandpower_bands(samples: &[f32], sample_rate_hz: f64) -> [f64; 5] {
-    let (power, fft_size) = power_spectrum(samples);
-    let df = sample_rate_hz / fft_size as f64;
-    let mut out = [0.0; 5];
-    for (b, &(lo, hi)) in BANDS_HZ.iter().enumerate() {
-        let lo_bin = (lo / df).ceil() as usize;
-        let hi_bin = ((hi / df).floor() as usize).min(power.len() - 1);
-        if lo_bin <= hi_bin {
-            out[b] = power[lo_bin..=hi_bin].iter().sum();
-        }
+    if samples.len() <= 1 || sample_rate_hz <= 0.0 {
+        return [0.0; 5];
     }
-    out
+    FFT_CACHE.with(|cell| {
+        cell.borrow_mut().with_spectrum(samples, |spec, n, fft_size| {
+            let df = sample_rate_hz / fft_size as f64;
+            let inv_n2 = 1.0 / (n as f64 * n as f64);
+            let mut out = [0.0; 5];
+            let max_bin = spec.len().saturating_sub(1);
+            for (b, &(lo, hi)) in BANDS_HZ.iter().enumerate() {
+                let lo_bin = (lo / df).ceil() as usize;
+                let hi_bin = ((hi / df).floor() as usize).min(max_bin);
+                if lo_bin <= hi_bin {
+                    let sum: f64 = spec[lo_bin..=hi_bin]
+                        .iter()
+                        .map(|c| {
+                            let re = c.re as f64;
+                            let im = c.im as f64;
+                            re * re + im * im
+                        })
+                        .sum();
+                    out[b] = sum * inv_n2;
+                }
+            }
+            out
+        })
+    })
 }
 
-/// Potência integrada numa faixa arbitrary (equivale a `BANDPOWER(ch, lo, hi)`).
+/// Potência integrada numa faixa arbitrária (equivale a `BANDPOWER(ch, lo, hi)`).
 pub fn bandpower(samples: &[f32], sample_rate_hz: f64, lo_hz: f64, hi_hz: f64) -> f64 {
-    let (power, fft_size) = power_spectrum(samples);
-    let df = sample_rate_hz / fft_size as f64;
-    let lo_bin = (lo_hz / df).ceil() as usize;
-    let hi_bin = ((hi_hz / df).floor() as usize).min(power.len().saturating_sub(1));
-    if lo_bin > hi_bin || power.is_empty() {
+    if samples.len() <= 1 || sample_rate_hz <= 0.0 {
         return 0.0;
     }
-    power[lo_bin..=hi_bin].iter().sum()
-}
-
-/// Espectro de potência (bins 0..N/2) de FFT radix-2 com janela de Hann.
-/// Retorna `(potência por bin, tamanho do FFT)` — `df = sr / fft_size`.
-fn power_spectrum(samples: &[f32]) -> (Vec<f64>, usize) {
-    let n = samples.len();
-    if n == 0 {
-        return (vec![0.0], 1);
-    }
-    let mut size = 1usize;
-    while size < n {
-        size <<= 1;
-    }
-    let mean = samples.iter().sum::<f32>() / n as f32;
-    let mut re = vec![0.0f64; size];
-    let mut im = vec![0.0f64; size];
-    for (i, &x) in samples.iter().enumerate() {
-        let hann = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
-        re[i] = ((x - mean) * hann as f32) as f64;
-    }
-    fft_radix2(&mut re, &mut im);
-    let half = size / 2 + 1;
-    ((0..half).map(|k| (re[k] * re[k] + im[k] * im[k]) / (n as f64 * n as f64)).collect(), size)
-}
-
-fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    // bit-reversal
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = -2.0 * std::f64::consts::PI / len as f64;
-        let (wlen_re, wlen_im) = (ang.cos(), ang.sin());
-        let mut i = 0;
-        while i < n {
-            let (mut w_re, mut w_im) = (1.0f64, 0.0f64);
-            for k in 0..len / 2 {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + len / 2] * w_re - im[i + k + len / 2] * w_im;
-                let v_im = re[i + k + len / 2] * w_im + im[i + k + len / 2] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + len / 2] = u_re - v_re;
-                im[i + k + len / 2] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
+    FFT_CACHE.with(|cell| {
+        cell.borrow_mut().with_spectrum(samples, |spec, n, fft_size| {
+            let df = sample_rate_hz / fft_size as f64;
+            let lo_bin = (lo_hz / df).ceil() as usize;
+            let hi_bin = ((hi_hz / df).floor() as usize).min(spec.len().saturating_sub(1));
+            if lo_bin > hi_bin || spec.is_empty() {
+                return 0.0;
             }
-            i += len;
-        }
-        len <<= 1;
-    }
+            let inv_n2 = 1.0 / (n as f64 * n as f64);
+            let sum: f64 = spec[lo_bin..=hi_bin]
+                .iter()
+                .map(|c| {
+                    let re = c.re as f64;
+                    let im = c.im as f64;
+                    re * re + im * im
+                })
+                .sum();
+            sum * inv_n2
+        })
+    })
 }
 
 /// Re-referenciamento CAR (Common Average Reference).
@@ -253,15 +350,24 @@ pub fn re_reference_car(
         return data.iter().map(|&x| x as f32).collect();
     }
     let inv = 1.0 / included.len() as f32;
-    let mut out = vec![0.0f32; data.len()];
-    for s in 0..n_samples {
-        let mut sum = 0.0f32;
-        for &c in &included {
-            sum += data[c * n_samples + s] as f32;
+    // Acesso sequencial channel-major: acumula a média por amostra varrendo
+    // canal a canal (cache-friendly + auto-vetorizável), depois subtrai.
+    let mut means = vec![0.0f32; n_samples];
+    for &c in &included {
+        let ch = &data[c * n_samples..(c + 1) * n_samples];
+        for (m, &v) in means.iter_mut().zip(ch.iter()) {
+            *m += v as f32;
         }
-        let mean = sum * inv;
-        for c in 0..n_channels {
-            out[c * n_samples + s] = data[c * n_samples + s] as f32 - mean;
+    }
+    for m in &mut means {
+        *m *= inv;
+    }
+    let mut out = vec![0.0f32; data.len()];
+    for c in 0..n_channels {
+        let src = &data[c * n_samples..(c + 1) * n_samples];
+        let dst = &mut out[c * n_samples..(c + 1) * n_samples];
+        for ((d, &s), &m) in dst.iter_mut().zip(src.iter()).zip(means.iter()) {
+            *d = s as f32 - m;
         }
     }
     out
@@ -446,5 +552,16 @@ mod tests {
     fn janelas_deslizantes() {
         assert_eq!(signal_window_starts(1000, 400, 100).len(), 7);
         assert!(signal_window_starts(100, 400, 100).is_empty());
+    }
+
+    #[test]
+    fn window_stats_bate_com_channel_stats() {
+        let sig = synthetic_channel(1000, 250.0, 1, 5000.0, 9);
+        let full = channel_stats(&sig, 250.0);
+        let fast = window_channel_stats(&sig, 250.0);
+        assert_eq!(full.rms, fast.rms);
+        assert_eq!(full.clipping_ratio, fast.clipping_ratio);
+        assert_eq!(full.flatline, fast.flatline);
+        assert_eq!(full.bandpower, fast.bandpower);
     }
 }

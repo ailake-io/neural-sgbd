@@ -4,8 +4,13 @@
 
 use anyhow::{Context, Result};
 use neuralsgbd_catalog::{Catalog, SegmentRow, SessionRow};
-use neuralsgbd_core::{default_channel_names, ChannelStats, ClockSync, Frame, SignalChunk};
-use neuralsgbd_dsp::{channel_stats, signal_window_starts, synthetic_channel};
+use neuralsgbd_core::{
+    default_channel_names, quantize_channel_f32, ChannelStats, ClockSync, Frame, SignalChunk,
+};
+use neuralsgbd_dsp::{
+    channel_stats, re_reference_car, signal_window_starts, synthetic_channel, window_channel_stats,
+    window_channel_stats_f32,
+};
 use neuralsgbd_storage::{read_wal, recover_wal, write_segment, RingBuffer, SegmentReader};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -111,10 +116,15 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
     let rig_id = format!("rig-{}ch", opts.channels);
     catalog.upsert_subject(&opts.subject_id, &opts.subject_id, &opts.protocol)?;
     catalog.upsert_rig(&rig_id, &format!("Sintético {} canais", opts.channels), "{}")?;
-    for (i, name) in names.iter().enumerate() {
-        let ang = 2.0 * std::f64::consts::PI * i as f64 / opts.channels.max(1) as f64;
-        catalog.add_electrode(&rig_id, name, 0.09 * ang.cos(), 0.09 * ang.sin(), 0.05, "synthetic-ref")?;
-    }
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let ang = 2.0 * std::f64::consts::PI * i as f64 / opts.channels.max(1) as f64;
+            (name.as_str(), 0.09 * ang.cos(), 0.09 * ang.sin(), 0.05, "synthetic-ref")
+        })
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
     let clock_pairs_hint = ClockSync::new(0, 5_000_000).with_drift_ppm(120.0);
     catalog.create_session(&SessionRow {
         session_id: opts.session_id.clone(),
@@ -187,6 +197,8 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
                 session_id: opts.session_id.clone(),
                 channel_names: names[c_start..c_end].to_vec(),
                 missing_channels: Vec::new(),
+                channel_scales: Vec::new(),
+                channel_offsets: Vec::new(),
                 shard_index: shard as u32,
                 shard_count: shard_count as u32,
                 sample_rate_hz: opts.sample_rate_hz as f64,
@@ -279,9 +291,12 @@ pub fn import_edf(
     let rig_id = format!("edf-{}ch", nch);
     catalog.upsert_subject(subject_id, subject_id, protocol)?;
     catalog.upsert_rig(&rig_id, &format!("EDF {}ch", nch), "{}")?;
-    for name in &edf.channel_names {
-        catalog.add_electrode(&rig_id, name, 0.0, 0.0, 0.0, "edf-original")?;
-    }
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = edf
+        .channel_names
+        .iter()
+        .map(|name| (name.as_str(), 0.0, 0.0, 0.0, "edf-original"))
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
     let clock = ClockSync::new(0, 5_000_000);
     catalog.create_session(&SessionRow {
         session_id: session_id.to_string(),
@@ -329,6 +344,8 @@ pub fn import_edf(
             session_id: session_id.to_string(),
             channel_names: edf.channel_names.clone(),
             missing_channels: Vec::new(),
+            channel_scales: Vec::new(),
+            channel_offsets: Vec::new(),
             shard_index: 0,
             shard_count: 1,
             sample_rate_hz: rate,
@@ -353,22 +370,27 @@ pub fn import_edf(
         seg_seq += 1;
         off += len;
     }
-    // TALs → anotações append-only (device_ts relativo ao início da sessão)
-    let mut ann = 0usize;
-    for (onset_s, label) in &edf.annotations {
-        let ts = (onset_s * 1e9) as i64;
-        catalog.add_annotation(&neuralsgbd_catalog::Annotation {
-            annotation_id: format!("edf-{session_id}-{ann}"),
-            session_id: session_id.to_string(),
-            device_ts_ns: ts,
-            ingest_ts_ns: clock.device_to_ingest(ts),
-            kind: "edf_tal".into(),
-            payload_json: serde_json::json!({"label": label, "source": file.file_name().unwrap_or_default().to_string_lossy()}).to_string(),
-            version: 0,
-            supersedes_id: None,
-        })?;
-        ann += 1;
-    }
+    // TALs → anotações append-only em transação única (device_ts relativo ao início da sessão)
+    let src_name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let anns_batch: Vec<neuralsgbd_catalog::Annotation> = edf
+        .annotations
+        .iter()
+        .enumerate()
+        .map(|(ann, (onset_s, label))| {
+            let ts = (onset_s * 1e9) as i64;
+            neuralsgbd_catalog::Annotation {
+                annotation_id: format!("edf-{session_id}-{ann}"),
+                session_id: session_id.to_string(),
+                device_ts_ns: ts,
+                ingest_ts_ns: clock.device_to_ingest(ts),
+                kind: "edf_tal".into(),
+                payload_json: serde_json::json!({"label": label, "source": &src_name}).to_string(),
+                version: 0,
+                supersedes_id: None,
+            }
+        })
+        .collect();
+    let ann = catalog.add_annotations_batch(&anns_batch)?;
     Ok(EdfImportReport {
         session_id: session_id.to_string(),
         subject_id: subject_id.to_string(),
@@ -434,9 +456,11 @@ pub fn record_from_source(
     let rig_id = format!("dev-{}", info.id);
     catalog.upsert_subject(subject_id, subject_id, protocol)?;
     catalog.upsert_rig(&rig_id, info.name, &serde_json::json!({"connection": info.connection}).to_string())?;
-    for name in &names {
-        catalog.add_electrode(&rig_id, name, 0.0, 0.0, 0.0, "device-original")?;
-    }
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), 0.0, 0.0, 0.0, "device-original"))
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
     let anchor_ingest = unix_now_ns();
     let clock_hint = ClockSync::new(0, anchor_ingest);
     catalog.create_session(&SessionRow {
@@ -475,8 +499,10 @@ pub fn record_from_source(
                 let chunk = SignalChunk {
                     session_id: session_id.to_string(),
                     channel_names: names.clone(),
-            missing_channels: Vec::new(),
-            shard_index: 0,
+                    missing_channels: Vec::new(),
+                    channel_scales: Vec::new(),
+                    channel_offsets: Vec::new(),
+                    shard_index: 0,
             shard_count: 1,
                     sample_rate_hz: rate,
                     start_device_ts_ns: start_dev,
@@ -601,9 +627,12 @@ pub fn import_segment_bytes(
     let rig_id = format!("rig-{}ch", header.n_channels);
     catalog.upsert_subject(subject_id, subject_id, protocol)?;
     catalog.upsert_rig(&rig_id, "Réplica de cluster", "{}")?;
-    for name in &header.channel_names {
-        catalog.add_electrode(&rig_id, name, 0.0, 0.0, 0.0, "replica")?;
-    }
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = header
+        .channel_names
+        .iter()
+        .map(|name| (name.as_str(), 0.0, 0.0, 0.0, "replica"))
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
     catalog.create_session(&SessionRow {
         session_id: session_id.to_string(),
         subject_id: subject_id.to_string(),
@@ -615,7 +644,7 @@ pub fn import_segment_bytes(
     let bytes_raw: usize = header.n_channels * header.n_samples_per_channel * 2;
     let bytes_comp = std::fs::metadata(&dest)?.len() as usize;
     catalog.record_segment(
-        &format!("seg-{session_id}-{}", header.seq), session_id,
+        &format!("seg-{session_id}-{}-shard{}", header.seq, header.shard_index), session_id,
         &format!("segments/{file_name}"), header.seq,
         header.start_device_ts_ns, header.end_device_ts_ns,
         header.n_channels, header.n_samples_per_channel,
@@ -691,9 +720,11 @@ pub fn import_zarr(
     let rig_id = format!("zarr-{}ch", z.n_channels);
     catalog.upsert_subject(subject_id, subject_id, protocol)?;
     catalog.upsert_rig(&rig_id, &format!("Zarr {}ch", z.n_channels), "{}")?;
-    for name in &names {
-        catalog.add_electrode(&rig_id, name, 0.0, 0.0, 0.0, "zarr")?;
-    }
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), 0.0, 0.0, 0.0, "zarr"))
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
     let clock = ClockSync::new(0, 5_000_000);
     catalog.create_session(&SessionRow {
         session_id: session_id.to_string(),
@@ -740,6 +771,8 @@ pub fn import_zarr(
             session_id: session_id.to_string(),
             channel_names: names.clone(),
             missing_channels: Vec::new(),
+            channel_scales: Vec::new(),
+            channel_offsets: Vec::new(),
             shard_index: 0,
             shard_count: 1,
             sample_rate_hz,
@@ -798,10 +831,13 @@ pub fn load_session_signal(db: &Path, session_id: &str) -> Result<LoadedSession>
     if segments.is_empty() {
         anyhow::bail!("sessão {session_id} sem segmentos");
     }
+    let total_samples: usize = segments.iter().map(|s| s.n_samples.max(0) as usize).sum();
+    let nch_expected = segments[0].n_channels.max(0) as usize;
     let mut names: Option<Vec<String>> = None;
-    let mut data: Vec<i16> = Vec::new();
-    let mut ingest_ts: Vec<i64> = Vec::new();
+    let mut data: Vec<i16> = vec![0i16; nch_expected * total_samples];
+    let mut ingest_ts: Vec<i64> = Vec::with_capacity(total_samples);
     let mut rate = 0.0f64;
+    let mut sample_offset = 0usize;
     for seg in &segments {
         let reader = SegmentReader::open(resolve_segment_path(db, &seg.path))?;
         if names.is_none() {
@@ -816,20 +852,27 @@ pub fn load_session_signal(db: &Path, session_id: &str) -> Result<LoadedSession>
             let dev = reader.header.start_device_ts_ns + (i as f64 * dt) as i64;
             ingest_ts.push(reader.header.clock.device_to_ingest(dev));
         }
-        if data.is_empty() {
-            data = chunk.data;
-        } else {
-            // anexa canal a canal (channel-major de segmentos consecutivos)
-            let prev_ns = ingest_ts.len() - ns;
-            let mut merged = vec![0i16; data.len() + chunk.data.len()];
+        if nch == nch_expected && sample_offset + ns <= total_samples {
             for c in 0..nch {
-                merged[c * (prev_ns + ns)..c * (prev_ns + ns) + prev_ns]
-                    .copy_from_slice(&data[c * prev_ns..(c + 1) * prev_ns]);
-                merged[c * (prev_ns + ns) + prev_ns..(c + 1) * (prev_ns + ns)]
-                    .copy_from_slice(&chunk.channel(c));
+                let dst = c * total_samples + sample_offset;
+                data[dst..dst + ns].copy_from_slice(chunk.channel(c));
+            }
+        } else {
+            // Fallback defensivo caso catálogo divirja dos cabeçalhos em disco
+            let prev_ns = sample_offset;
+            let new_total = prev_ns + ns;
+            let mut merged = vec![0i16; nch * new_total];
+            for c in 0..nch {
+                if prev_ns > 0 {
+                    merged[c * new_total..c * new_total + prev_ns]
+                        .copy_from_slice(&data[c * prev_ns..(c + 1) * prev_ns]);
+                }
+                merged[c * new_total + prev_ns..(c + 1) * new_total]
+                    .copy_from_slice(chunk.channel(c));
             }
             data = merged;
         }
+        sample_offset += ns;
     }
     Ok(LoadedSession {
         channel_names: names.unwrap_or_default(),
@@ -1151,26 +1194,41 @@ pub struct TailFrame {
     pub mean_rms: f64,
 }
 
+fn summarize_tail_frame(f: &Frame) -> TailFrame {
+    let n = f.data.len().max(1) as f64;
+    let rms = (f.data.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n).sqrt();
+    TailFrame {
+        seq: f.seq,
+        device_ts_ns: f.device_ts_ns,
+        ingest_ts_ns: f.ingest_ts_ns,
+        n_channels: f.n_channels,
+        n_samples: f.n_samples,
+        mean_rms: rms,
+    }
+}
+
 /// Últimos `frames` do WAL de uma sessão (acesso closed-loop aos quadros
 /// recentes, antes/depois do flush em segmentos). Leitura tolerante a cauda
 /// parcial de crash (usa só registros com CRC válido).
 pub fn tail_frames(db: &Path, session_id: &str, frames: usize) -> Result<Vec<TailFrame>> {
+    let (out, _) = tail_frames_since(db, session_id, 0, frames)?;
+    Ok(out)
+}
+
+/// Leitura incremental do WAL a partir de `start_offset`: retorna até os
+/// `max_frames` últimos quadros novos e o novo offset válido (O(novos bytes)).
+pub fn tail_frames_since(
+    db: &Path,
+    session_id: &str,
+    start_offset: u64,
+    max_frames: usize,
+) -> Result<(Vec<TailFrame>, u64)> {
     let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
-    let scan = neuralsgbd_storage::read_wal(&wal_path)
+    let scan = neuralsgbd_storage::read_wal_from(&wal_path, start_offset)
         .with_context(|| format!("ler WAL {}", wal_path.display()))?;
-    let skip = scan.frames.len().saturating_sub(frames.max(1));
-    Ok(scan.frames.iter().skip(skip).map(|f| {
-        let n = f.data.len().max(1) as f64;
-        let rms = (f.data.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n).sqrt();
-        TailFrame {
-            seq: f.seq,
-            device_ts_ns: f.device_ts_ns,
-            ingest_ts_ns: f.ingest_ts_ns,
-            n_channels: f.n_channels,
-            n_samples: f.n_samples,
-            mean_rms: rms,
-        }
-    }).collect())
+    let skip = scan.frames.len().saturating_sub(max_frames.max(1));
+    let out = scan.frames.iter().skip(skip).map(summarize_tail_frame).collect();
+    Ok((out, scan.valid_bytes))
 }
 
 // ---------------- consultas / visualização ----------------
@@ -1208,6 +1266,193 @@ pub struct QueryWindowsResult {
     pub windows: Vec<WindowSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueryWindowsOpts {
+    pub duration_s: f64,
+    pub step_s: f64,
+    pub max_clipping: f64,
+    /// Aplica Common Average Reference (CAR) antes de calcular RMS/bandpower.
+    pub car: bool,
+    /// Nomes ou prefixos de canais excluídos da média CAR (ex.: `["EOG1","EOG2"]`).
+    pub exclude_car: Vec<String>,
+    /// Subconjunto opcional de canais a incluir.
+    pub channels: Option<Vec<String>>,
+    /// Recorte temporal opcional [start_s, end_s] relativo ao início da sessão.
+    pub start_s: Option<f64>,
+    pub end_s: Option<f64>,
+}
+
+impl Default for QueryWindowsOpts {
+    fn default() -> Self {
+        Self {
+            duration_s: 1.0,
+            step_s: 1.0,
+            max_clipping: 0.01,
+            car: false,
+            exclude_car: Vec::new(),
+            channels: None,
+            start_s: None,
+            end_s: None,
+        }
+    }
+}
+
+fn query_segment_windows(
+    db: &Path,
+    seg: &SegmentRow,
+    session_start_ts: i64,
+    opts: &QueryWindowsOpts,
+) -> Result<(usize, usize, usize, Vec<WindowSummary>)> {
+    let min_ts = opts.start_s.map(|s| session_start_ts + (s * 1e9) as i64);
+    let max_ts = opts.end_s.map(|s| session_start_ts + (s * 1e9) as i64);
+    if let Some(mn) = min_ts {
+        if seg.end_device_ts_ns < mn {
+            return Ok((0, 0, 0, Vec::new()));
+        }
+    }
+    if let Some(mx) = max_ts {
+        if seg.start_device_ts_ns > mx {
+            return Ok((0, 0, 0, Vec::new()));
+        }
+    }
+
+    let path = resolve_segment_path(db, &seg.path);
+    let reader = SegmentReader::open(&path).with_context(|| format!("abrir {}", path.display()))?;
+    let blocks_total = reader.blocks.len();
+    let rate = reader.header.sample_rate_hz;
+    let dur = (opts.duration_s * rate) as usize;
+    let step = (opts.step_s * rate).max(1.0) as usize;
+    let mut windows = Vec::new();
+    let has_custom_filters = opts.car || opts.channels.is_some() || min_ts.is_some() || max_ts.is_some();
+
+    // Fast path: sem CAR/recorte customizado e janela única cobrindo o segmento
+    // inteiro → responde direto dos zone maps do cabeçalho, sem descomprimir!
+    if !has_custom_filters && dur > 0 && dur == reader.header.n_samples_per_channel && step >= dur {
+        let mut kept_names = Vec::new();
+        let mut rms_sum = 0.0;
+        let mut bp_sum = [0.0; 5];
+        let mut max_clip = 0.0f64;
+        let mut any_flat = false;
+        let mut pruned = 0usize;
+        for block in &reader.blocks {
+            let s = &block.stats;
+            if s.clipping_ratio <= opts.max_clipping && !s.flatline {
+                kept_names.push(reader.header.channel_names[block.channel_idx].clone());
+                rms_sum += s.rms;
+                max_clip = max_clip.max(s.clipping_ratio);
+                any_flat |= s.flatline;
+                for b in 0..5 { bp_sum[b] += s.bandpower[b]; }
+            } else {
+                pruned += 1;
+            }
+        }
+        if !kept_names.is_empty() {
+            let nch = kept_names.len() as f64;
+            windows.push(WindowSummary {
+                segment_file: seg.file_name.clone(),
+                segment_seq: seg.seq as u64,
+                window_index: 0,
+                start_sample: 0,
+                start_device_ts_ns: reader.header.start_device_ts_ns,
+                channels_used: kept_names.len(),
+                channel_names_used: kept_names,
+                mean_rms: rms_sum / nch,
+                max_clipping_ratio: max_clip,
+                bandpower_mean: bp_sum.map(|v| v / nch),
+                any_flatline: any_flat,
+            });
+        }
+        return Ok((blocks_total, 0, pruned, windows));
+    }
+
+    let max_clipping = opts.max_clipping;
+    let (chunk, read, pruned) =
+        reader.read_chunk_where(|s| s.clipping_ratio <= max_clipping && !s.flatline)?;
+    if chunk.n_channels() == 0 {
+        return Ok((blocks_total, read, pruned, windows));
+    }
+    let nsamp = chunk.n_samples_per_channel();
+    // Índices de canais selecionados após filtro opcional `--channels`
+    let selected_idxs: Vec<usize> = match &opts.channels {
+        Some(wanted) => chunk
+            .channel_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| wanted.iter().any(|w| w == *n))
+            .map(|(i, _)| i)
+            .collect(),
+        None => (0..chunk.n_channels()).collect(),
+    };
+    if selected_idxs.is_empty() {
+        return Ok((blocks_total, read, pruned, windows));
+    }
+    let selected_names: Vec<String> = selected_idxs
+        .iter()
+        .map(|&i| chunk.channel_names[i].clone())
+        .collect();
+
+    // Se CAR estiver ativo, re-referencia todo o chunk uma única vez (channel-major).
+    let car_buf: Option<Vec<f32>> = if opts.car {
+        let exclude: Vec<bool> = chunk
+            .channel_names
+            .iter()
+            .map(|name| {
+                opts.exclude_car
+                    .iter()
+                    .any(|ex| name == ex || name.starts_with(ex))
+            })
+            .collect();
+        Some(re_reference_car(&chunk.data, chunk.n_channels(), nsamp, &exclude))
+    } else {
+        None
+    };
+
+    for (wi, start) in signal_window_starts(nsamp, dur, step).iter().enumerate() {
+        let win_ts = chunk.start_device_ts_ns + (*start as f64 * 1e9 / rate) as i64;
+        if let Some(mn) = min_ts {
+            if win_ts < mn {
+                continue;
+            }
+        }
+        if let Some(mx) = max_ts {
+            if win_ts > mx {
+                break;
+            }
+        }
+        let mut rms_sum = 0.0;
+        let mut bp_sum = [0.0; 5];
+        let mut max_clip = 0.0f64;
+        let mut any_flat = false;
+        for &c in &selected_idxs {
+            let st = if let Some(ref car_data) = car_buf {
+                let slice = &car_data[c * nsamp + *start..c * nsamp + *start + dur];
+                window_channel_stats_f32(slice, rate)
+            } else {
+                window_channel_stats(&chunk.channel(c)[*start..*start + dur], rate)
+            };
+            rms_sum += st.rms;
+            max_clip = max_clip.max(st.clipping_ratio);
+            any_flat |= st.flatline;
+            for b in 0..5 { bp_sum[b] += st.bandpower[b]; }
+        }
+        let nch = selected_idxs.len() as f64;
+        windows.push(WindowSummary {
+            segment_file: seg.file_name.clone(),
+            segment_seq: seg.seq as u64,
+            window_index: wi,
+            start_sample: *start,
+            start_device_ts_ns: win_ts,
+            channels_used: selected_idxs.len(),
+            channel_names_used: selected_names.clone(),
+            mean_rms: rms_sum / nch,
+            max_clipping_ratio: max_clip,
+            bandpower_mean: bp_sum.map(|v| v / nch),
+            any_flatline: any_flat,
+        });
+    }
+    Ok((blocks_total, read, pruned, windows))
+}
+
 pub fn query_windows(
     db: &Path,
     session_id: &str,
@@ -1215,55 +1460,80 @@ pub fn query_windows(
     step_s: f64,
     max_clipping: f64,
 ) -> Result<QueryWindowsResult> {
+    query_windows_with_opts(
+        db,
+        session_id,
+        &QueryWindowsOpts { duration_s, step_s, max_clipping, ..Default::default() },
+    )
+}
+
+pub fn query_windows_with_opts(
+    db: &Path,
+    session_id: &str,
+    opts: &QueryWindowsOpts,
+) -> Result<QueryWindowsResult> {
     let catalog = Catalog::open(db).context("abrir catálogo")?;
     let segments = catalog.list_segments(Some(session_id))?;
+    let session_start_ts = segments.first().map(|s| s.start_device_ts_ns).unwrap_or(0);
     let mut explain = ExplainInfo { segments: segments.len(), blocks_total: 0, blocks_read: 0, blocks_pruned: 0 };
     let mut windows = Vec::new();
-    for seg in &segments {
-        let path = resolve_segment_path(db, &seg.path);
-        let reader = SegmentReader::open(&path).with_context(|| format!("abrir {}", path.display()))?;
-        explain.blocks_total += reader.blocks.len();
-        let rate = reader.header.sample_rate_hz;
-        let (chunk, read, pruned) =
-            reader.read_chunk_where(|s| s.clipping_ratio <= max_clipping && !s.flatline)?;
-        explain.blocks_read += read;
-        explain.blocks_pruned += pruned;
-        if chunk.n_channels() == 0 { continue; }
-        let dur = (duration_s * rate) as usize;
-        let step = (step_s * rate).max(1.0) as usize;
-        for (wi, start) in signal_window_starts(chunk.n_samples_per_channel(), dur, step).iter().enumerate() {
-            let mut rms_sum = 0.0;
-            let mut bp_sum = [0.0; 5];
-            let mut max_clip = 0.0f64;
-            let mut any_flat = false;
-            for c in 0..chunk.n_channels() {
-                let st = channel_stats(&chunk.channel(c)[*start..start + dur], rate);
-                rms_sum += st.rms;
-                max_clip = max_clip.max(st.clipping_ratio);
-                any_flat |= st.flatline;
-                for b in 0..5 { bp_sum[b] += st.bandpower[b]; }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(segments.len().max(1));
+    if workers <= 1 || segments.len() < 2 {
+        for seg in &segments {
+            let (bt, br, bp, mut w) = query_segment_windows(db, seg, session_start_ts, opts)?;
+            explain.blocks_total += bt;
+            explain.blocks_read += br;
+            explain.blocks_pruned += bp;
+            windows.append(&mut w);
+        }
+    } else {
+        // Paraleliza por segmento (descompressão + CAR + FFT/bandpower independentes).
+        let per = (segments.len() + workers - 1) / workers;
+        let parts = std::thread::scope(|scope| -> Result<Vec<(usize, usize, usize, Vec<WindowSummary>)>> {
+            let mut handles = Vec::new();
+            let mut start = 0usize;
+            while start < segments.len() {
+                let end = (start + per).min(segments.len());
+                let slice = &segments[start..end];
+                handles.push(scope.spawn(move || -> Result<(usize, usize, usize, Vec<WindowSummary>)> {
+                    let (mut bt, mut br, mut bp) = (0usize, 0usize, 0usize);
+                    let mut local_w = Vec::new();
+                    for seg in slice {
+                        let (t, r, p, mut w) = query_segment_windows(db, seg, session_start_ts, opts)?;
+                        bt += t;
+                        br += r;
+                        bp += p;
+                        local_w.append(&mut w);
+                    }
+                    Ok((bt, br, bp, local_w))
+                }));
+                start = end;
             }
-            let nch = chunk.n_channels() as f64;
-            windows.push(WindowSummary {
-                segment_file: seg.file_name.clone(),
-                segment_seq: seg.seq as u64,
-                window_index: wi,
-                start_sample: *start,
-                start_device_ts_ns: chunk.start_device_ts_ns + (*start as f64 * 1e9 / rate) as i64,
-                channels_used: chunk.n_channels(),
-                channel_names_used: chunk.channel_names.clone(),
-                mean_rms: rms_sum / nch,
-                max_clipping_ratio: max_clip,
-                bandpower_mean: bp_sum.map(|v| v / nch),
-                any_flatline: any_flat,
-            });
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(part)) => out.push(part),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => anyhow::bail!("thread de query_windows falhou"),
+                }
+            }
+            Ok(out)
+        })?;
+        for (bt, br, bp, mut w) in parts {
+            explain.blocks_total += bt;
+            explain.blocks_read += br;
+            explain.blocks_pruned += bp;
+            windows.append(&mut w);
         }
     }
     Ok(QueryWindowsResult {
         session_id: session_id.to_string(),
-        duration_s,
-        step_s,
-        max_clipping,
+        duration_s: opts.duration_s,
+        step_s: opts.step_s,
+        max_clipping: opts.max_clipping,
         explain,
         windows: merge_shard_windows(windows),
     })
@@ -1492,4 +1762,795 @@ pub fn recover_db(db: &Path) -> Result<Vec<(String, u64)>> {
         }
     }
     Ok(out)
+}
+
+// ---------------- Onda 3: SessionWriter assíncrono, read_signal, import/export, compact ----------------
+
+#[allow(dead_code)]
+struct FlushTask {
+    seq: u64,
+    chunk: SignalChunk,
+    clock: ClockSync,
+}
+
+/// Escritor de sessão embutido com **flush assíncrono em background** e acesso
+/// direto ao `RingBuffer` para closed-loop no mesmo processo (Onda 3).
+#[allow(dead_code)]
+pub struct SessionWriter {
+    session_id: String,
+    subject_id: String,
+    channel_names: Vec<String>,
+    sample_rate_hz: f64,
+    flush_samples: usize,
+    wal: neuralsgbd_storage::AnyWalWriter,
+    ring: std::sync::Arc<RingBuffer>,
+    flush_tx: Option<std::sync::mpsc::SyncSender<FlushTask>>,
+    flush_handle: Option<std::thread::JoinHandle<Result<Vec<SegmentReport>>>>,
+    buf_channels: Vec<Vec<i16>>,
+    seg_pairs: Vec<(i64, i64)>,
+    seg_start_device: Option<i64>,
+    seg_start_ingest: Option<i64>,
+    seg_seq: u64,
+    frames: u64,
+    total_samples: u64,
+    anchor_ingest: i64,
+    started: std::time::Instant,
+}
+
+#[allow(dead_code)]
+impl SessionWriter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        db: &Path,
+        session_id: &str,
+        subject_id: &str,
+        protocol: &str,
+        channel_names: &[String],
+        sample_rate_hz: f64,
+        flush_seconds: usize,
+        wal_sync_every_frames: usize,
+    ) -> Result<Self> {
+        if channel_names.is_empty() {
+            anyhow::bail!("SessionWriter exige ao menos 1 canal");
+        }
+        std::fs::create_dir_all(wal_dir(db))?;
+        std::fs::create_dir_all(seg_dir(db))?;
+        let catalog = Catalog::open(db).context("abrir catálogo")?;
+        let nch = channel_names.len();
+        let rig_id = format!("stream-{nch}ch");
+        catalog.upsert_subject(subject_id, subject_id, protocol)?;
+        catalog.upsert_rig(&rig_id, &format!("Stream {nch}ch"), "{}")?;
+        let electrodes: Vec<(&str, f64, f64, f64, &str)> = channel_names
+            .iter()
+            .map(|n| (n.as_str(), 0.0, 0.0, 0.0, "stream"))
+            .collect();
+        catalog.add_electrodes_batch(&rig_id, &electrodes)?;
+        let anchor_ingest = unix_now_ns();
+        let clock_hint = ClockSync::new(0, anchor_ingest);
+        catalog.create_session(
+            &SessionRow {
+                session_id: session_id.to_string(),
+                subject_id: subject_id.to_string(),
+                rig_id,
+                protocol: protocol.to_string(),
+                started_at: String::new(),
+                sample_rate_hz,
+            },
+            &serde_json::to_string(&clock_hint)?,
+        )?;
+        drop(catalog);
+
+        let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
+        let wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, wal_sync_every_frames, false)
+            .context("abrir WAL")?;
+        let ring = std::sync::Arc::new(RingBuffer::new(4096));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<FlushTask>(4);
+        let db_bg = db.to_path_buf();
+        let sess_bg = session_id.to_string();
+        let handle = std::thread::spawn(move || -> Result<Vec<SegmentReport>> {
+            let cat = Catalog::open(&db_bg).context("abrir catálogo no flusher")?;
+            let mut reports = Vec::new();
+            for task in rx {
+                let file_name = format!(
+                    "{}_{:06}_{}.nsg",
+                    sess_bg, task.seq, task.chunk.start_device_ts_ns
+                );
+                let rel = format!("segments/{file_name}");
+                let info = write_segment(
+                    seg_dir(&db_bg).join(&file_name),
+                    task.seq,
+                    &task.chunk,
+                    task.clock,
+                )?;
+                let len = task.chunk.n_samples_per_channel();
+                cat.record_segment(
+                    &format!("seg-{sess_bg}-{}-shard0", task.seq),
+                    &sess_bg,
+                    &rel,
+                    task.seq,
+                    task.chunk.start_device_ts_ns,
+                    task.chunk.end_device_ts_ns,
+                    task.chunk.n_channels(),
+                    len,
+                    info.bytes_raw,
+                    info.bytes_compressed,
+                    &serde_json::to_string(&info.header)?,
+                )?;
+                reports.push(SegmentReport {
+                    seq: task.seq,
+                    file_name,
+                    samples_per_channel: len,
+                    bytes_raw: info.bytes_raw,
+                    bytes_compressed: info.bytes_compressed,
+                    compression_ratio: info.compression_ratio(),
+                });
+            }
+            Ok(reports)
+        });
+
+        Ok(Self {
+            session_id: session_id.to_string(),
+            subject_id: subject_id.to_string(),
+            channel_names: channel_names.to_vec(),
+            sample_rate_hz,
+            flush_samples: ((sample_rate_hz * flush_seconds.max(1) as f64) as usize).max(1),
+            wal,
+            ring,
+            flush_tx: Some(tx),
+            flush_handle: Some(handle),
+            buf_channels: vec![Vec::new(); nch],
+            seg_pairs: Vec::new(),
+            seg_start_device: None,
+            seg_start_ingest: None,
+            seg_seq: 0,
+            frames: 0,
+            total_samples: 0,
+            anchor_ingest,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    /// Handle compartilhado do `RingBuffer` para consumidores closed-loop no mesmo processo.
+    pub fn ring(&self) -> std::sync::Arc<RingBuffer> {
+        self.ring.clone()
+    }
+
+    /// Insere um bloco `channel-major` (`n_channels × n_samples`) no hot path
+    /// (RingBuffer + WAL) e despacha flushes completos em background.
+    pub fn append_samples(&mut self, device_ts_ns: i64, channel_major_i16: &[i16]) -> Result<()> {
+        let nch = self.channel_names.len();
+        if channel_major_i16.is_empty() {
+            return Ok(());
+        }
+        if channel_major_i16.len() % nch != 0 {
+            anyhow::bail!(
+                "comprimento {} não é múltiplo de {nch} canais",
+                channel_major_i16.len()
+            );
+        }
+        let ns = channel_major_i16.len() / nch;
+        let ingest_ts = unix_now_ns();
+        let frame = Frame::new(
+            self.frames,
+            device_ts_ns,
+            ingest_ts,
+            nch as u16,
+            ns as u16,
+            channel_major_i16.to_vec(),
+        )?;
+        self.wal.append(&frame).context("WAL append")?;
+        self.ring.push(frame);
+        self.frames += 1;
+        if self.seg_start_device.is_none() {
+            self.seg_start_device = Some(device_ts_ns);
+            self.seg_start_ingest = Some(ingest_ts);
+        }
+        self.seg_pairs.push((device_ts_ns, ingest_ts));
+        for c in 0..nch {
+            self.buf_channels[c].extend_from_slice(&channel_major_i16[c * ns..(c + 1) * ns]);
+        }
+        self.total_samples += ns as u64;
+        if self.buf_channels[0].len() >= self.flush_samples {
+            self.dispatch_flush()?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_flush(&mut self) -> Result<()> {
+        let len = self.buf_channels.first().map(|c| c.len()).unwrap_or(0);
+        if len == 0 {
+            return Ok(());
+        }
+        let clock = ClockSync::estimate(&self.seg_pairs).unwrap_or(ClockSync::new(
+            self.seg_pairs.first().map(|p| p.0).unwrap_or(0),
+            self.seg_pairs.first().map(|p| p.1).unwrap_or(self.anchor_ingest),
+        ));
+        let start_dev = self.seg_start_device.unwrap_or(0);
+        let mut data = Vec::with_capacity(self.channel_names.len() * len);
+        for ch in &self.buf_channels {
+            data.extend_from_slice(ch);
+        }
+        let chunk = SignalChunk {
+            session_id: self.session_id.clone(),
+            channel_names: self.channel_names.clone(),
+            missing_channels: Vec::new(),
+            channel_scales: Vec::new(),
+            channel_offsets: Vec::new(),
+            shard_index: 0,
+            shard_count: 1,
+            sample_rate_hz: self.sample_rate_hz,
+            start_device_ts_ns: start_dev,
+            start_ingest_ts_ns: self.seg_start_ingest.unwrap_or(self.anchor_ingest),
+            end_device_ts_ns: start_dev + (len as f64 * 1e9 / self.sample_rate_hz) as i64,
+            data,
+        };
+        let task = FlushTask { seq: self.seg_seq, chunk, clock };
+        self.seg_seq += 1;
+        for ch in &mut self.buf_channels {
+            ch.clear();
+        }
+        self.seg_pairs.clear();
+        self.seg_start_device = None;
+        self.seg_start_ingest = None;
+        if let Some(ref tx) = self.flush_tx {
+            tx.send(task).map_err(|_| anyhow::anyhow!("thread de flush encerrou prematuramente"))?;
+        }
+        Ok(())
+    }
+
+    /// Finaliza a sessão: despacha o resto do buffer, aguarda todos os flushes
+    /// em background e sincroniza o WAL.
+    pub fn finish(mut self) -> Result<RecordReport> {
+        self.dispatch_flush()?;
+        self.wal.sync()?;
+        let wal_bytes = self.wal.bytes_written();
+        self.flush_tx.take();
+        let segments = match self.flush_handle.take() {
+            Some(h) => h.join().map_err(|_| anyhow::anyhow!("panic na thread de flush"))??,
+            None => Vec::new(),
+        };
+        Ok(RecordReport {
+            session_id: self.session_id,
+            subject_id: self.subject_id,
+            device: "SessionWriter (async flush)".into(),
+            channels: self.channel_names.len(),
+            channel_names: self.channel_names,
+            sample_rate_hz: self.sample_rate_hz,
+            frames: self.frames,
+            samples_per_channel: self.total_samples,
+            seconds: self.total_samples as f64 / self.sample_rate_hz,
+            wal_bytes,
+            ring_dropped_frames: self.ring.dropped(),
+            segments,
+            elapsed_ms: self.started.elapsed().as_millis(),
+        })
+    }
+}
+
+/// Ingere uma matriz 2D `f32` (`n_channels × n_samples`, channel-major em µV/mV)
+/// preservando precisão física via `scale_uv`/`offset_uv` por canal no `.nsg`.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn ingest_array_f32(
+    db: &Path,
+    session_id: &str,
+    subject_id: &str,
+    protocol: &str,
+    channel_names: &[String],
+    sample_rate_hz: f64,
+    data_f32: &[f32],
+    flush_seconds: usize,
+) -> Result<IngestReport> {
+    let t0 = std::time::Instant::now();
+    let nch = channel_names.len();
+    if nch == 0 || data_f32.len() % nch != 0 {
+        anyhow::bail!("array inválido: {} valores para {nch} canais", data_f32.len());
+    }
+    let total = data_f32.len() / nch;
+    std::fs::create_dir_all(wal_dir(db))?;
+    std::fs::create_dir_all(seg_dir(db))?;
+    let catalog = Catalog::open(db).context("abrir catálogo")?;
+    let rig_id = format!("array-{nch}ch");
+    catalog.upsert_subject(subject_id, subject_id, protocol)?;
+    catalog.upsert_rig(&rig_id, &format!("Array {nch}ch (scaled)"), "{}")?;
+    let electrodes: Vec<(&str, f64, f64, f64, &str)> = channel_names
+        .iter()
+        .map(|n| (n.as_str(), 0.0, 0.0, 0.0, "array"))
+        .collect();
+    catalog.add_electrodes_batch(&rig_id, &electrodes)?;
+    let clock = ClockSync::new(0, unix_now_ns());
+    catalog.create_session(
+        &SessionRow {
+            session_id: session_id.to_string(),
+            subject_id: subject_id.to_string(),
+            rig_id,
+            protocol: protocol.to_string(),
+            started_at: String::new(),
+            sample_rate_hz,
+        },
+        &serde_json::to_string(&clock)?,
+    )?;
+
+    // Quantiza cada canal preservando toda a resolução de 16 bits + escala física.
+    let mut channels_q: Vec<Vec<i16>> = Vec::with_capacity(nch);
+    let mut scales: Vec<f32> = Vec::with_capacity(nch);
+    let mut offsets: Vec<f32> = Vec::with_capacity(nch);
+    for c in 0..nch {
+        let (q, sc, off) = quantize_channel_f32(&data_f32[c * total..(c + 1) * total]);
+        channels_q.push(q);
+        scales.push(sc);
+        offsets.push(off);
+    }
+
+    let wal_path = wal_dir(db).join(format!("{session_id}.wal"));
+    let mut wal = neuralsgbd_storage::AnyWalWriter::open(&wal_path, 16, false)?;
+    let frame_samples = 256usize;
+    let mut seq = 0u64;
+    let mut start = 0usize;
+    while start < total {
+        let ns = frame_samples.min(total - start);
+        let mut fdata = Vec::with_capacity(nch * ns);
+        for ch in &channels_q {
+            fdata.extend_from_slice(&ch[start..start + ns]);
+        }
+        let dev_ts = (start as f64 * 1e9 / sample_rate_hz) as i64;
+        let frame = Frame::new(seq, dev_ts, clock.device_to_ingest(dev_ts), nch as u16, ns as u16, fdata)?;
+        wal.append(&frame)?;
+        seq += 1;
+        start += ns;
+    }
+    wal.sync()?;
+    let wal_bytes = wal.bytes_written();
+    drop(wal);
+
+    let flush_samples = ((sample_rate_hz * flush_seconds.max(1) as f64) as usize).max(1);
+    let mut reports = Vec::new();
+    let mut seg_seq = 0u64;
+    let mut off = 0usize;
+    let dt = 1e9 / sample_rate_hz;
+    while off < total {
+        let len = flush_samples.min(total - off);
+        let mut data = Vec::with_capacity(nch * len);
+        for ch in &channels_q {
+            data.extend_from_slice(&ch[off..off + len]);
+        }
+        let chunk = SignalChunk {
+            session_id: session_id.to_string(),
+            channel_names: channel_names.to_vec(),
+            missing_channels: Vec::new(),
+            channel_scales: scales.clone(),
+            channel_offsets: offsets.clone(),
+            shard_index: 0,
+            shard_count: 1,
+            sample_rate_hz,
+            start_device_ts_ns: (off as f64 * dt) as i64,
+            start_ingest_ts_ns: clock.device_to_ingest((off as f64 * dt) as i64),
+            end_device_ts_ns: ((off + len) as f64 * dt) as i64,
+            data,
+        };
+        let file_name = format!("{}_{:06}_{}.nsg", session_id, seg_seq, chunk.start_device_ts_ns);
+        let info = write_segment(seg_dir(db).join(&file_name), seg_seq, &chunk, clock)?;
+        catalog.record_segment(
+            &format!("seg-{session_id}-{seg_seq}-shard0"),
+            session_id,
+            &format!("segments/{file_name}"),
+            seg_seq,
+            chunk.start_device_ts_ns,
+            chunk.end_device_ts_ns,
+            nch,
+            len,
+            info.bytes_raw,
+            info.bytes_compressed,
+            &serde_json::to_string(&info.header)?,
+        )?;
+        reports.push(SegmentReport {
+            seq: seg_seq,
+            file_name,
+            samples_per_channel: len,
+            bytes_raw: info.bytes_raw,
+            bytes_compressed: info.bytes_compressed,
+            compression_ratio: info.compression_ratio(),
+        });
+        seg_seq += 1;
+        off += len;
+    }
+
+    let elapsed = t0.elapsed();
+    let raw_bytes = nch * total * 2;
+    Ok(IngestReport {
+        session_id: session_id.to_string(),
+        subject_id: subject_id.to_string(),
+        channels: nch,
+        sample_rate_hz: sample_rate_hz as usize,
+        seconds: (total as f64 / sample_rate_hz).ceil() as usize,
+        frames: seq,
+        samples_per_channel: total,
+        raw_bytes,
+        wal_bytes,
+        elapsed_ms: elapsed.as_millis(),
+        throughput_mb_s: raw_bytes as f64 / elapsed.as_secs_f64().max(1e-9) / 1e6,
+        clock_drift_ppm: clock.drift_ppm,
+        segments: reports,
+    })
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ReadSignalResult {
+    pub session_id: String,
+    pub channel_names: Vec<String>,
+    pub sample_rate_hz: f64,
+    pub start_device_ts_ns: i64,
+    pub n_samples: usize,
+    /// Valores físicos em µV (`f32`), channel-major `[n_channels × n_samples]`.
+    pub data_uv: Vec<f32>,
+}
+
+/// Lê sinal físico (`f32` em µV com `scale_uv`/`offset_uv` aplicados) de uma
+/// sessão, com filtro opcional de canais e janela temporal `[start_s, end_s]`.
+/// Descomprime apenas os segmentos e blocos estritamente necessários.
+pub fn read_signal(
+    db: &Path,
+    session_id: &str,
+    channels: Option<&[String]>,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+) -> Result<ReadSignalResult> {
+    let catalog = Catalog::open(db).context("abrir catálogo")?;
+    let segments = catalog.list_segments(Some(session_id))?;
+    if segments.is_empty() {
+        anyhow::bail!("sessão {session_id} sem segmentos");
+    }
+    let origin_ts = segments[0].start_device_ts_ns;
+    let min_ts = start_s.map(|s| origin_ts + (s * 1e9) as i64);
+    let max_ts = end_s.map(|s| origin_ts + (s * 1e9) as i64);
+
+    let mut per_channel: Vec<Vec<f32>> = Vec::new();
+    let mut out_names: Vec<String> = Vec::new();
+    let mut rate = 0.0f64;
+    let mut first_ts: Option<i64> = None;
+
+    for seg in &segments {
+        if let Some(mn) = min_ts {
+            if seg.end_device_ts_ns < mn {
+                continue;
+            }
+        }
+        if let Some(mx) = max_ts {
+            if seg.start_device_ts_ns > mx {
+                continue;
+            }
+        }
+        let reader = SegmentReader::open(resolve_segment_path(db, &seg.path))?;
+        rate = reader.header.sample_rate_hz;
+        let ns = reader.header.n_samples_per_channel;
+        let dt = 1e9 / rate;
+        let s_lo = min_ts
+            .map(|mn| {
+                if mn <= reader.header.start_device_ts_ns {
+                    0
+                } else {
+                    (((mn - reader.header.start_device_ts_ns) as f64 / dt).floor() as usize).min(ns)
+                }
+            })
+            .unwrap_or(0);
+        let s_hi = max_ts
+            .map(|mx| {
+                if mx >= reader.header.end_device_ts_ns {
+                    ns
+                } else {
+                    (((mx - reader.header.start_device_ts_ns) as f64 / dt).ceil() as usize).min(ns)
+                }
+            })
+            .unwrap_or(ns);
+        if s_lo >= s_hi {
+            continue;
+        }
+        if first_ts.is_none() {
+            first_ts = Some(reader.header.start_device_ts_ns + (s_lo as f64 * dt) as i64);
+        }
+
+        let wanted_idxs: Vec<usize> = match channels {
+            Some(wanted) => wanted
+                .iter()
+                .filter_map(|w| reader.header.channel_names.iter().position(|n| n == w))
+                .collect(),
+            None => (0..reader.header.channel_names.len()).collect(),
+        };
+        if out_names.is_empty() {
+            out_names = wanted_idxs
+                .iter()
+                .map(|&ci| reader.header.channel_names[ci].clone())
+                .collect();
+            per_channel = vec![Vec::new(); out_names.len()];
+        }
+        for (out_i, &ci) in wanted_idxs.iter().enumerate() {
+            let raw = reader.read_channel(ci)?;
+            let sc = reader.header.channel_scales.get(ci).copied().filter(|&s| s > 0.0).unwrap_or(1.0);
+            let off = reader.header.channel_offsets.get(ci).copied().unwrap_or(0.0);
+            per_channel[out_i].extend(raw[s_lo..s_hi].iter().map(|&v| v as f32 * sc + off));
+        }
+    }
+
+    let n_samples = per_channel.first().map(|c| c.len()).unwrap_or(0);
+    let mut data_uv = Vec::with_capacity(out_names.len() * n_samples);
+    for ch in per_channel {
+        data_uv.extend_from_slice(&ch);
+    }
+    Ok(ReadSignalResult {
+        session_id: session_id.to_string(),
+        channel_names: out_names,
+        sample_rate_hz: rate,
+        start_device_ts_ns: first_ts.unwrap_or(origin_ts),
+        n_samples,
+        data_uv,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct MultiSignalView {
+    pub session_id: String,
+    pub segment_seq: u64,
+    pub file_name: String,
+    pub all_channel_names: Vec<String>,
+    pub selected_channels: Vec<String>,
+    pub sample_rate_hz: f64,
+    pub start_device_ts_ns: i64,
+    pub original_samples: usize,
+    pub stride: usize,
+    pub car_applied: bool,
+    /// Séries por canal selecionado (já em µV `f32`, subamostradas por `stride`).
+    pub series: Vec<Vec<f32>>,
+}
+
+/// Visualização multi-canal de um segmento com toggle opcional de CAR (UI web).
+pub fn signal_view_multi(
+    db: &Path,
+    session_id: &str,
+    segment_seq: u64,
+    channel_indices: &[usize],
+    max_points: usize,
+    car: bool,
+) -> Result<MultiSignalView> {
+    let catalog = Catalog::open(db).context("abrir catálogo")?;
+    let segments = catalog.list_segments(Some(session_id))?;
+    let seg = segments
+        .iter()
+        .find(|s| s.seq == segment_seq as i64)
+        .with_context(|| format!("segmento seq={segment_seq} da sessão {session_id} não encontrado"))?;
+    let reader = SegmentReader::open(resolve_segment_path(db, &seg.path))?;
+    let nch_total = reader.header.channel_names.len();
+    let ns = reader.header.n_samples_per_channel;
+    let stride = (ns / max_points.max(1)).max(1);
+    let chosen: Vec<usize> = if channel_indices.is_empty() {
+        vec![0]
+    } else {
+        channel_indices.iter().copied().filter(|&i| i < nch_total).collect()
+    };
+    let selected_channels: Vec<String> = chosen
+        .iter()
+        .map(|&i| reader.header.channel_names[i].clone())
+        .collect();
+    let series: Vec<Vec<f32>> = if car {
+        let chunk = reader.read_chunk()?;
+        let exclude: Vec<bool> = chunk
+            .channel_names
+            .iter()
+            .map(|n| n.starts_with("EOG"))
+            .collect();
+        let car_data = re_reference_car(&chunk.data, chunk.n_channels(), ns, &exclude);
+        chosen
+            .iter()
+            .map(|&ci| {
+                let sc = reader.header.channel_scales.get(ci).copied().filter(|&s| s > 0.0).unwrap_or(1.0);
+                car_data[ci * ns..(ci + 1) * ns]
+                    .iter()
+                    .step_by(stride)
+                    .map(|&v| v * sc)
+                    .collect()
+            })
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(chosen.len());
+        for &ci in &chosen {
+            let raw = reader.read_channel(ci)?;
+            let sc = reader.header.channel_scales.get(ci).copied().filter(|&s| s > 0.0).unwrap_or(1.0);
+            let off = reader.header.channel_offsets.get(ci).copied().unwrap_or(0.0);
+            out.push(raw.iter().step_by(stride).map(|&v| v as f32 * sc + off).collect());
+        }
+        out
+    };
+    Ok(MultiSignalView {
+        session_id: session_id.to_string(),
+        segment_seq,
+        file_name: seg.file_name.clone(),
+        all_channel_names: reader.header.channel_names.clone(),
+        selected_channels,
+        sample_rate_hz: reader.header.sample_rate_hz,
+        start_device_ts_ns: reader.header.start_device_ts_ns,
+        original_samples: ns,
+        stride,
+        car_applied: car,
+        series,
+    })
+}
+
+/// Importação unificada com auto-detecção pelo tipo de arquivo/diretório
+/// (`.edf`, `.bdf`, `.csv`, ou diretório Zarr v2 contendo `.zarray`).
+pub fn import_auto(
+    db: &Path,
+    source: &Path,
+    session_id: &str,
+    subject_id: &str,
+    protocol: &str,
+    rate_hint: Option<f64>,
+    flush_seconds: usize,
+) -> Result<serde_json::Value> {
+    if source.is_dir() && source.join(".zarray").exists() {
+        let rate = rate_hint.unwrap_or(1000.0);
+        let r = import_zarr(db, source, session_id, subject_id, protocol, rate, flush_seconds)?;
+        return Ok(serde_json::to_value(r)?);
+    }
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "edf" | "bdf" => {
+            let r = import_edf(db, source, session_id, subject_id, protocol, flush_seconds)?;
+            Ok(serde_json::to_value(r)?)
+        }
+        "csv" | "tsv" => {
+            let rate = rate_hint.unwrap_or(250.0);
+            let mut src = neuralsgbd_connectors::CsvSource::open(source, rate, 256)
+                .with_context(|| format!("abrir CSV {}", source.display()))?;
+            let r = record_from_source(db, session_id, subject_id, protocol, &mut src, flush_seconds, 0.0, false)?;
+            Ok(serde_json::to_value(r)?)
+        }
+        other => anyhow::bail!(
+            "formato não reconhecido para '{}' (extensão '.{other}'; suportados: .edf, .bdf, .csv, diretório Zarr)",
+            source.display()
+        ),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportReport {
+    pub session_id: String,
+    pub path: String,
+    pub format: String,
+    pub channels: usize,
+    pub samples_per_channel: usize,
+    pub bytes_written: u64,
+}
+
+/// Exporta uma sessão (ou recorte de canais/tempo) para `.csv` ou `.npy`
+/// (NumPy v1.0 2D float32 `[n_channels, n_samples]`, carregável via `np.load`).
+pub fn export_signal(
+    db: &Path,
+    session_id: &str,
+    dest: &Path,
+    channels: Option<&[String]>,
+    start_s: Option<f64>,
+    end_s: Option<f64>,
+) -> Result<ExportReport> {
+    use std::io::Write;
+    let sig = read_signal(db, session_id, channels, start_s, end_s)?;
+    let nch = sig.channel_names.len();
+    let ns = sig.n_samples;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "csv".into());
+
+    let format = match ext.as_str() {
+        "npy" => {
+            // Formato NumPy NPY v1.0: magic + ver + header_len(u16) + dict ASCII alinhado a 64B + f32 LE
+            let dict = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({nch}, {ns}), }}"
+            );
+            let preamble = 10usize;
+            let pad = (64 - ((preamble + dict.len() + 1) % 64)) % 64;
+            let mut hdr = dict.into_bytes();
+            hdr.resize(hdr.len() + pad, b' ');
+            hdr.push(b'\n');
+            let mut f = std::io::BufWriter::new(std::fs::File::create(dest)?);
+            f.write_all(b"\x93NUMPY\x01\x00")?;
+            f.write_all(&(hdr.len() as u16).to_le_bytes())?;
+            f.write_all(&hdr)?;
+            #[cfg(target_endian = "little")]
+            {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(sig.data_uv.as_ptr() as *const u8, sig.data_uv.len() * 4)
+                };
+                f.write_all(raw)?;
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &v in &sig.data_uv {
+                    f.write_all(&v.to_le_bytes())?;
+                }
+            }
+            f.flush()?;
+            "npy"
+        }
+        _ => {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(dest)?);
+            writeln!(f, "{}", sig.channel_names.join(","))?;
+            for s in 0..ns {
+                for c in 0..nch {
+                    if c > 0 {
+                        f.write_all(b",")?;
+                    }
+                    write!(f, "{:.4}", sig.data_uv[c * ns + s])?;
+                }
+                f.write_all(b"\n")?;
+            }
+            f.flush()?;
+            "csv"
+        }
+    };
+    let bytes_written = std::fs::metadata(dest)?.len();
+    Ok(ExportReport {
+        session_id: session_id.to_string(),
+        path: dest.display().to_string(),
+        format: format.to_string(),
+        channels: nch,
+        samples_per_channel: ns,
+        bytes_written,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompactReport {
+    pub wals_removed: usize,
+    pub bytes_reclaimed: u64,
+    pub wals_kept: usize,
+}
+
+/// Remove com segurança arquivos `.wal` de sessões cujos segmentos já estão
+/// persistidos e verificados no disco (recupera ~50% de espaço após flush).
+pub fn compact_wals(db: &Path) -> Result<CompactReport> {
+    let catalog = Catalog::open(db).context("abrir catálogo")?;
+    let mut removed = 0usize;
+    let mut kept = 0usize;
+    let mut reclaimed = 0u64;
+    if let Ok(entries) = std::fs::read_dir(wal_dir(db)) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("wal") {
+                continue;
+            }
+            let Some(session_id) = p.file_stem().and_then(|s| s.to_str()) else {
+                kept += 1;
+                continue;
+            };
+            let segs = catalog.list_segments(Some(session_id))?;
+            if segs.is_empty() {
+                kept += 1;
+                continue;
+            }
+            // Confirma que todos os segmentos da sessão existem e passam CRC antes de remover o WAL.
+            let all_ok = segs.iter().all(|s| {
+                SegmentReader::open(resolve_segment_path(db, &s.path))
+                    .and_then(|r| r.verify())
+                    .is_ok()
+            });
+            if all_ok {
+                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                std::fs::remove_file(&p)?;
+                removed += 1;
+                reclaimed += sz;
+            } else {
+                kept += 1;
+            }
+        }
+    }
+    Ok(CompactReport { wals_removed: removed, bytes_reclaimed: reclaimed, wals_kept: kept })
 }

@@ -50,7 +50,8 @@ neuralsgbd-dsp = { path = "crates/neuralsgbd-dsp" }
 neuralsgbd-connectors = { path = "crates/neuralsgbd-connectors", default-features = false }
 neuralsgbd-datafusion = { path = "crates/neuralsgbd-datafusion", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+rustyline = { version = "14", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
