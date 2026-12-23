@@ -906,6 +906,50 @@ impl PyDatabase {
     ) -> PyResult<Py<PyAny>> {
         to_py(py, &self.db.similar_cross_subject(ref_session, ref_segment_seq, ref_window_index, k).map_err(err)?)
     }
+
+    // ---------- v0.5.0: Arquivo único .nsdb, Backup Incremental, Retenção & Segurança ----------
+
+    /// Empacota o banco inteiro em um arquivo `.nsdb` portátil com CRC32 + Zstd.
+    fn pack(&self, py: Python<'_>, out_path: String) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.pack(&out_path).map_err(err)?)
+    }
+
+    /// Backup incremental consistente para `dest_dir`.
+    fn backup_incremental(&self, py: Python<'_>, dest_dir: String) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.backup_incremental(&dest_dir).map_err(err)?)
+    }
+
+    /// Aplica política de retenção de sessões/dias (use `dry_run=True` para pré-visualizar).
+    #[pyo3(signature = (keep_sessions=None, keep_days=None, dry_run=false))]
+    fn apply_retention(
+        &self,
+        py: Python<'_>,
+        keep_sessions: Option<usize>,
+        keep_days: Option<u64>,
+        dry_run: bool,
+    ) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.apply_retention(keep_sessions, keep_days, dry_run).map_err(err)?)
+    }
+
+    /// Cria chave de API RBAC (`read` | `ingest` | `admin`); retorna `{"key": ..., "secret": ...}`.
+    #[pyo3(signature = (name, role="read"))]
+    fn create_api_key(&self, py: Python<'_>, name: &str, role: &str) -> PyResult<Py<PyAny>> {
+        let r = nsdb::service::parse_role(role).map_err(err)?;
+        let (key, secret) = self.db.create_api_key(name, r).map_err(err)?;
+        to_py(py, &serde_json::json!({"key": key, "secret": secret}))
+    }
+
+    /// Lista eventos recentes da trilha de auditoria append-only (`audit_log`).
+    #[pyo3(signature = (limit=50, action=None))]
+    fn audit_log(&self, py: Python<'_>, limit: usize, action: Option<String>) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.audit_log(limit, action.as_deref()).map_err(err)?)
+    }
+}
+
+/// Extrai e verifica um container `.nsdb` para `dest_dir`.
+#[pyfunction]
+fn unpack(py: Python<'_>, archive_path: String, dest_dir: String) -> PyResult<Py<PyAny>> {
+    to_py(py, &nsdb::Database::unpack(&archive_path, &dest_dir).map_err(err)?)
 }
 
 /// Avalia segurança eletroquímica (Shannon k ≤ 1.85 + balanço de carga) de um pulso bifásico.
@@ -933,6 +977,7 @@ fn neuralsgbd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
     m.add_class::<PySessionWriter>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(unpack, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_stim_safety, m)?)?;
     Ok(())
 }

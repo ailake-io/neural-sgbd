@@ -161,6 +161,37 @@ impl Database {
         service::backup_db(&self.path, dest.as_ref())
     }
 
+    pub fn backup_incremental(&self, dest: impl AsRef<Path>) -> Result<service::IncrementalBackupReport> {
+        service::backup_db_incremental(&self.path, dest.as_ref())
+    }
+
+    pub fn pack(&self, out_file: impl AsRef<Path>) -> Result<neuralsgbd_storage::ArchiveReport> {
+        service::pack_db(&self.path, out_file.as_ref())
+    }
+
+    pub fn unpack(archive_file: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<service::RestoreReport> {
+        service::unpack_db(archive_file.as_ref(), dest.as_ref())
+    }
+
+    pub fn apply_retention(
+        &self,
+        keep_sessions: Option<usize>,
+        keep_days: Option<u64>,
+        dry_run: bool,
+    ) -> Result<service::RetentionReport> {
+        service::apply_retention(&self.path, keep_sessions, keep_days, dry_run)
+    }
+
+    pub fn create_api_key(&self, name: &str, role: neuralsgbd_catalog::Role) -> Result<(neuralsgbd_catalog::ApiKeyRow, String)> {
+        let cat = neuralsgbd_catalog::Catalog::open(&self.path)?;
+        Ok(cat.create_api_key(name, role)?)
+    }
+
+    pub fn audit_log(&self, limit: usize, action: Option<&str>) -> Result<Vec<neuralsgbd_catalog::AuditRow>> {
+        let cat = neuralsgbd_catalog::Catalog::open(&self.path)?;
+        Ok(cat.list_audit(limit, action)?)
+    }
+
     pub fn ingest_synthetic(&self, opts: &service::IngestOpts) -> Result<service::IngestReport> {
         service::ingest_synthetic(&self.path, opts)
     }
@@ -597,5 +628,57 @@ mod tests {
         assert!(ver.contains_key("nss-bs-p02-0"));
 
         let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn v05_pack_unpack_backup_incremental_retencao_e_auth() {
+        let p = tmp_db("v05_src");
+        let p_inc = tmp_db("v05_inc");
+        let p_unp = tmp_db("v05_unp");
+        let archive = std::env::temp_dir().join(format!("nsdb_v05_{}.nsdb", std::process::id()));
+        let _ = std::fs::remove_file(&archive);
+
+        let db = Database::open(&p).unwrap();
+        let mut o = service::IngestOpts::default();
+        o.session_id = "s-old".into(); o.channels = 4; o.sample_rate_hz = 250; o.seconds = 2; o.flush_seconds = 2; o.sync_wal = false;
+        db.ingest_synthetic(&o).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        o.session_id = "s-new".into();
+        db.ingest_synthetic(&o).unwrap();
+
+        // 1) Pack .nsdb + inspect + unpack + verify
+        let pack_rep = db.pack(&archive).unwrap();
+        assert!(pack_rep.files >= 3);
+        let insp = service::inspect_nsdb(&archive).unwrap();
+        assert_eq!(insp.files, pack_rep.files);
+        let unp_rep = Database::unpack(&archive, &p_unp).unwrap();
+        assert!(unp_rep.verified.values().all(|v| !v.starts_with("FALHA")));
+
+        // 2) Backup incremental: 1ª vez full, 2ª vez pula segmentos imutáveis!
+        let b1 = db.backup_incremental(&p_inc).unwrap();
+        assert_eq!(b1.mode, "full");
+        assert_eq!(b1.files_skipped, 0);
+        let b2 = db.backup_incremental(&p_inc).unwrap();
+        assert_eq!(b2.mode, "incremental");
+        assert!(b2.files_skipped >= 2, "segmentos .nsg imutáveis devem ser pulados");
+
+        // 3) Auth RBAC + audit log
+        let (key_row, secret) = db.create_api_key("ci-test", neuralsgbd_catalog::Role::Ingest).unwrap();
+        assert!(secret.starts_with("nsdb_"));
+        assert_eq!(key_row.role, "ingest");
+        let aud = db.audit_log(20, None).unwrap();
+        assert!(aud.len() >= 2);
+
+        // 4) Retenção (dry_run + real mantendo 1 sessão mais recente)
+        let dry = db.apply_retention(Some(1), None, true).unwrap();
+        assert_eq!(dry.sessions_pruned.len(), 1);
+        let real = db.apply_retention(Some(1), None, false).unwrap();
+        assert_eq!(real.sessions_pruned.len(), 1);
+        assert!(real.files_removed >= 1);
+
+        let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(&p_inc);
+        let _ = std::fs::remove_dir_all(&p_unp);
+        let _ = std::fs::remove_file(&archive);
     }
 }

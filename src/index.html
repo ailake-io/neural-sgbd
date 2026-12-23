@@ -3,132 +3,295 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Neural-SGBD — Console Neurodados/BCI</title>
+<title>Neural-SGBD — Console Neurodados/BCI &amp; Neuralink</title>
 <style>
   :root{--bg:#0d1117;--panel:#161b22;--panel2:#1c2330;--line:#2d333b;--txt:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
   *{box-sizing:border-box} body{margin:0;font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
   header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;flex-wrap:wrap}
   header h1{font-size:19px;margin:0} header .sub{color:var(--mut);font-size:12px}
-  main{padding:16px 20px;display:grid;gap:14px;max-width:1400px;margin:0 auto}
-  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  nav.tabs{display:flex;gap:6px;padding:10px 20px 0;max-width:1400px;margin:0 auto;flex-wrap:wrap}
+  nav.tabs button{background:var(--panel);border:1px solid var(--line);color:var(--mut);border-radius:8px 8px 0 0;padding:8px 14px;font-weight:600}
+  nav.tabs button.active{background:var(--panel2);color:var(--txt);border-bottom-color:var(--acc);box-shadow:inset 0 -2px 0 var(--acc)}
+  main{padding:14px 20px 28px;display:grid;gap:14px;max-width:1400px;margin:0 auto}
+  .tabpane{display:none;gap:14px} .tabpane.active{display:grid}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
   .card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-  .card b{display:block;font-size:22px} .card span{color:var(--mut);font-size:12px}
+  .card b{display:block;font-size:21px} .card span{color:var(--mut);font-size:12px}
   .row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
   label{color:var(--mut);font-size:12px;display:block}
   label.inline{display:flex;align-items:center;gap:6px;padding:7px 4px;cursor:pointer;color:var(--txt)}
   select,input,button,textarea{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
   textarea{width:100%;font-family:ui-monospace,monospace;font-size:12.5px}
   button{background:#1f6feb;border-color:#1f6feb;cursor:pointer;font-weight:600} button:hover{background:#388bfd}
-  button.sec{background:var(--panel2);border-color:var(--line)}
+  button.sec{background:var(--panel2);border-color:var(--line)} button.sec:hover{background:#263042}
   canvas{width:100%;height:300px;background:#0a0e14;border-radius:8px;border:1px solid var(--line);cursor:grab}
   canvas.scope{height:90px;cursor:default}
+  canvas.retino{height:380px;cursor:crosshair}
+  canvas.tele{height:200px;cursor:default}
   table{width:100%;border-collapse:collapse;font-size:12.5px} th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
   th{color:var(--mut);font-weight:600} tr.win{cursor:pointer} tr.win:hover{background:var(--panel2)} tr.sel{background:#1c2f4a}
-  .badge{padding:1px 7px;border-radius:20px;font-size:11px;border:1px solid var(--line)}
+  .badge{padding:2px 8px;border-radius:20px;font-size:11px;border:1px solid var(--line);display:inline-block}
   .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
-  .grid2{display:grid;grid-template-columns:1.6fr 1fr;gap:14px} @media(max-width:900px){.grid2{grid-template-columns:1fr}}
+  .grid2{display:grid;grid-template-columns:1.5fr 1fr;gap:14px} @media(max-width:900px){.grid2{grid-template-columns:1fr}}
   .barwrap{display:flex;align-items:center;gap:8px;margin:5px 0} .barwrap label{width:74px}
   .bar{height:14px;background:linear-gradient(90deg,#1f6feb,#58a6ff);border-radius:3px;min-width:2px}
   .mono{font-family:ui-monospace,monospace;font-size:12px;color:var(--mut)} .err{color:var(--bad);white-space:pre-wrap}
   pre.sqlout{background:#0a0e14;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:240px;font-size:12px;margin:8px 0 0}
   h2{font-size:15px;margin:2px 0 10px}
+  .elec-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:6px;margin-top:8px}
+  .elec-tile{border-radius:7px;padding:6px 8px;border:1px solid var(--line);font-size:11px;background:#111720}
+  .elec-tile.active{border-color:#2ea043;background:#0e2416}
+  .elec-tile.noisy{border-color:#d29922;background:#261f0e}
+  .elec-tile.retracted{border-color:#f85149;background:#2a1214}
+  .elec-tile.disabled{opacity:.55}
 </style>
 </head>
 <body>
 <header>
-  <div><h1>🧠 Neural-SGBD</h1><div class="sub">SGBD nativo para neurodados/BCI · console visual</div></div>
+  <div>
+    <h1>🧠 Neural-SGBD <span class="badge" id="hdrBadges">v0.5.0</span></h1>
+    <div class="sub">SGBD nativo para neurodados/BCI · Neuralink N1 &amp; Blindsight · console visual</div>
+  </div>
   <div class="row" style="margin-left:auto">
+    <div><label>API Key (RBAC)</label><input id="inApiKey" type="password" placeholder="opcional" size="18"></div>
     <button id="btnDemo">▶ Gerar dados sintéticos</button>
     <button id="btnCompact" class="sec">🗜 Compactar WAL</button>
     <button id="btnRefresh" class="sec">↻ Atualizar</button>
   </div>
 </header>
+
+<nav class="tabs">
+  <button class="tabbtn active" data-tab="signals">📊 Sinais &amp; DSP</button>
+  <button class="tabbtn" data-tab="blindsight">👁️ Blindsight (Fosfenos)</button>
+  <button class="tabbtn" data-tab="neuralink">🧬 Neuralink N1 (Threads &amp; Telemetria)</button>
+  <button class="tabbtn" data-tab="security">🔐 Segurança &amp; Operação</button>
+</nav>
+
 <main>
   <div class="cards" id="cards"></div>
   <div id="err" class="err"></div>
 
-  <section class="panel">
-    <h2>Sinal — waveform multi-canal (scroll = zoom · arrastar = pan · marcadores = anotações/pulsos)</h2>
-    <div class="row">
-      <div><label>Sessão</label><select id="selSession"></select></div>
-      <div><label>Segmento</label><select id="selSegment"></select></div>
-      <div><label>Canal</label><select id="selChannel"></select></div>
-      <div><label>Modo</label><select id="selMode"><option value="single">1 canal</option><option value="top4">Top 4 canais</option><option value="top8">Top 8 canais</option></select></div>
-      <label class="inline"><input id="chkCar" type="checkbox"> CAR (excl. EOG)</label>
-      <div><label>Clipping máx (pruning)</label><input id="inClip" type="number" step="0.01" min="0" max="1" value="1"></div>
-      <button id="btnSignal">Carregar sinal</button>
-      <button id="btnResetZoom" class="sec">Reset zoom</button>
-    </div>
-    <p class="mono" id="signalMeta">nenhum sinal carregado</p>
-    <canvas id="wave" width="1200" height="300"></canvas>
-    <div class="row" style="margin-top:8px">
-      <button id="btnLive" class="sec">▶ Live osciloscópio (SSE)</button>
-      <span class="mono" id="liveLog">closed-loop: frames incrementais do WAL aparecem aqui ao vivo</span>
-    </div>
-    <canvas id="scope" class="scope" width="1200" height="90" style="margin-top:6px;display:none"></canvas>
-  </section>
-
-  <div class="grid2">
+  <!-- ABA 1: SINAIS & DSP -->
+  <div id="pane-signals" class="tabpane active">
     <section class="panel">
-      <h2>Qualidade por canal (zone map do bloco)</h2>
-      <div style="max-height:320px;overflow:auto">
-        <table><thead><tr><th>Canal</th><th>RMS</th><th>P2P</th><th>Clipping</th><th>Linha 50/60Hz</th><th>Estado</th></tr></thead>
-        <tbody id="tblQuality"></tbody></table>
+      <h2>Sinal — waveform multi-canal (scroll = zoom · arrastar = pan · marcadores = anotações/pulsos)</h2>
+      <div class="row">
+        <div><label>Sessão</label><select id="selSession"></select></div>
+        <div><label>Segmento</label><select id="selSegment"></select></div>
+        <div><label>Canal</label><select id="selChannel"></select></div>
+        <div><label>Modo</label><select id="selMode"><option value="single">1 canal</option><option value="top4">Top 4 canais</option><option value="top8">Top 8 canais</option></select></div>
+        <label class="inline"><input id="chkCar" type="checkbox"> CAR (excl. EOG)</label>
+        <div><label>Clipping máx (pruning)</label><input id="inClip" type="number" step="0.01" min="0" max="1" value="1"></div>
+        <button id="btnSignal">Carregar sinal</button>
+        <button id="btnResetZoom" class="sec">Reset zoom</button>
+      </div>
+      <p class="mono" id="signalMeta">nenhum sinal carregado</p>
+      <canvas id="wave" width="1200" height="300"></canvas>
+      <div class="row" style="margin-top:8px">
+        <button id="btnLive" class="sec">▶ Live osciloscópio (WS/SSE)</button>
+        <span class="mono" id="liveLog">closed-loop: frames ao vivo via WebSocket RFC 6455 / SSE</span>
+      </div>
+      <canvas id="scope" class="scope" width="1200" height="90" style="margin-top:6px;display:none"></canvas>
+    </section>
+
+    <div class="grid2">
+      <section class="panel">
+        <h2>Qualidade por canal (zone map do bloco)</h2>
+        <div style="max-height:320px;overflow:auto">
+          <table><thead><tr><th>Canal</th><th>RMS</th><th>P2P</th><th>Clipping</th><th>Linha 50/60Hz</th><th>Estado</th></tr></thead>
+          <tbody id="tblQuality"></tbody></table>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Bandpower da janela selecionada</h2>
+        <div id="bands"><p class="mono">clique numa janela abaixo</p></div>
+        <h2 style="margin-top:16px">Escalas clínicas</h2>
+        <div id="assessList" class="mono">—</div>
+        <div class="row" style="margin-top:8px">
+          <div><label>Sujeito</label><input id="asSubj" value="S01" size="8"></div>
+          <div><label>Escala</label><input id="asScale" value="Fugl-Meyer" size="12"></div>
+          <div><label>Score</label><input id="asScore" type="number" step="0.1" value="42"></div>
+          <button id="btnAssess" class="sec">Adicionar</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>SIGNAL_WINDOWS — clique para ver o espectro</h2>
+      <div class="row">
+        <div><label>Duração (s)</label><input id="inDur" type="number" step="0.5" min="0.1" value="1"></div>
+        <div><label>Passo (s)</label><input id="inStep" type="number" step="0.5" min="0.1" value="1"></div>
+        <label class="inline"><input id="chkWinCar" type="checkbox"> CAR</label>
+        <button id="btnWindows">Executar consulta</button>
+        <span class="mono" id="explain"></span>
+      </div>
+      <div style="max-height:340px;overflow:auto;margin-top:10px">
+        <table><thead><tr><th>Seg</th><th>Janela</th><th>Início (amostra)</th><th>Canais</th><th>RMS médio</th><th>Clipping máx</th><th>Alfa μ (8–13Hz)</th></tr></thead>
+        <tbody id="tblWindows"></tbody></table>
       </div>
     </section>
+
     <section class="panel">
-      <h2>Bandpower da janela selecionada</h2>
-      <div id="bands"><p class="mono">clique numa janela abaixo</p></div>
-      <h2 style="margin-top:16px">Escalas clínicas</h2>
-      <div id="assessList" class="mono">—</div>
+      <h2>Console SQL (DataFusion)</h2>
+      <textarea id="sqlInput" rows="2">SELECT session_id, COUNT(*) AS janelas, AVG(bandpower_alpha) AS alfa_medio FROM signal_windows GROUP BY session_id</textarea>
       <div class="row" style="margin-top:8px">
-        <div><label>Sujeito</label><input id="asSubj" value="S01" size="8"></div>
-        <div><label>Escala</label><input id="asScale" value="Fugl-Meyer" size="12"></div>
-        <div><label>Score</label><input id="asScore" type="number" step="0.1" value="42"></div>
-        <button id="btnAssess" class="sec">Adicionar</button>
+        <button id="btnSql">▶ Executar SQL</button>
+        <span class="mono" id="sqlMeta">requer build --features datafusion</span>
+      </div>
+      <pre id="sqlOut" class="sqlout" style="display:none"></pre>
+    </section>
+  </div>
+
+  <!-- ABA 2: BLINDSIGHT (FOSFENOS & SEGURANÇA ELETROQUÍMICA) -->
+  <div id="pane-blindsight" class="tabpane">
+    <div class="grid2">
+      <section class="panel">
+        <h2>Mapa Retinotópico de Fosfenos (V1/V2 · campo visual em graus)</h2>
+        <div class="row" style="margin-bottom:8px">
+          <div><label>Rig / Implante</label><select id="selRig"></select></div>
+          <div><label>AS OF (YYYY-MM-DD HH:MM:SS)</label><input id="inAsOf" placeholder="mais recente" size="20"></div>
+          <button id="btnLoadNeuralink">Carregar mapa</button>
+        </div>
+        <canvas id="retino" class="retino" width="760" height="380"></canvas>
+        <p class="mono" id="retinoMeta">passe o mouse sobre um fosfeno para ver limiar (µA), versão e coordenadas</p>
+      </section>
+
+      <section class="panel">
+        <h2>Calculadora de Segurança Cortical — Critério de Shannon (k ≤ 1.85)</h2>
+        <div class="row">
+          <div><label>Fase 1 (µA)</label><input id="stP1Ua" type="number" value="-25" size="7"></div>
+          <div><label>Duração 1 (µs)</label><input id="stP1Us" type="number" value="200" size="7"></div>
+          <div><label>Fase 2 (µA)</label><input id="stP2Ua" type="number" value="25" size="7"></div>
+          <div><label>Duração 2 (µs)</label><input id="stP2Us" type="number" value="200" size="7"></div>
+          <div><label>Área contato (µm²)</label><input id="stArea" type="number" value="177" size="7"></div>
+          <button id="btnStimCheck">Avaliar pulso</button>
+        </div>
+        <div id="stimResult" style="margin-top:12px" class="mono">clique em "Avaliar pulso"</div>
+
+        <h2 style="margin-top:18px">Fosfenos calibrados (append-only versionado)</h2>
+        <div style="max-height:220px;overflow:auto">
+          <table><thead><tr><th>Canal</th><th>Az°</th><th>El°</th><th>Tam°</th><th>Limiar µA</th><th>v</th></tr></thead>
+          <tbody id="tblPhosphenes"></tbody></table>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Ensaios Psicofísicos &amp; Comportamentais (2AFC / Landolt C / BPS)</h2>
+      <div style="max-height:260px;overflow:auto">
+        <table><thead><tr><th>Trial</th><th>Tarefa</th><th>Correto</th><th>RT (ms)</th><th>BPS</th><th>Mapa v</th><th>Estímulo</th></tr></thead>
+        <tbody id="tblTrials"></tbody></table>
       </div>
     </section>
   </div>
 
-  <section class="panel">
-    <h2>SIGNAL_WINDOWS — clique para ver o espectro</h2>
-    <div class="row">
-      <div><label>Duração (s)</label><input id="inDur" type="number" step="0.5" min="0.1" value="1"></div>
-      <div><label>Passo (s)</label><input id="inStep" type="number" step="0.5" min="0.1" value="1"></div>
-      <label class="inline"><input id="chkWinCar" type="checkbox"> CAR</label>
-      <button id="btnWindows">Executar consulta</button>
-      <span class="mono" id="explain"></span>
-    </div>
-    <div style="max-height:340px;overflow:auto;margin-top:10px">
-      <table><thead><tr><th>Seg</th><th>Janela</th><th>Início (amostra)</th><th>Canais</th><th>RMS médio</th><th>Clipping máx</th><th>Alfa μ (8–13Hz)</th></tr></thead>
-      <tbody id="tblWindows"></tbody></table>
-    </div>
-  </section>
+  <!-- ABA 3: NEURALINK N1 (THREADS, SAÚDE DE ELETRODOS, TELEMETRIA & .NSE/.NSS) -->
+  <div id="pane-neuralink" class="tabpane">
+    <section class="panel">
+      <h2>Saúde de Eletrodos / Threads (impedância kΩ · SNR dB · detecção de retração)</h2>
+      <div id="elecSummary" class="mono">—</div>
+      <div id="elecGrid" class="elec-grid"></div>
+      <div style="max-height:220px;overflow:auto;margin-top:10px">
+        <table><thead><tr><th>Canal</th><th>Medido em</th><th>Impedância (kΩ)</th><th>SNR (dB)</th><th>Status</th></tr></thead>
+        <tbody id="tblElecHealth"></tbody></table>
+      </div>
+    </section>
 
-  <section class="panel">
-    <h2>Console SQL (DataFusion)</h2>
-    <textarea id="sqlInput" rows="2">SELECT session_id, COUNT(*) AS janelas, AVG(bandpower_alpha) AS alfa_medio FROM signal_windows GROUP BY session_id</textarea>
-    <div class="row" style="margin-top:8px">
-      <button id="btnSql">▶ Executar SQL</button>
-      <span class="mono" id="sqlMeta">requer build --features datafusion</span>
+    <div class="grid2">
+      <section class="panel">
+        <h2>Telemetria do Implante (Temperatura °C · Bateria % · Perda BLE)</h2>
+        <canvas id="teleCanvas" class="tele" width="760" height="200"></canvas>
+        <div style="max-height:180px;overflow:auto;margin-top:8px">
+          <table><thead><tr><th>Tempo (s)</th><th>Temp °C</th><th>Bateria %</th><th>Perda BLE %</th><th>Carga</th></tr></thead>
+          <tbody id="tblTelemetry"></tbody></table>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Segmentos Binários de Eventos (.nse Spikes / .nss Estimulação)</h2>
+        <div style="max-height:360px;overflow:auto">
+          <table><thead><tr><th>Tipo</th><th>Arquivo</th><th>Itens</th><th>Shannon k máx</th><th>Segurança</th><th>Comprimido</th></tr></thead>
+          <tbody id="tblEventSegs"></tbody></table>
+        </div>
+      </section>
     </div>
-    <pre id="sqlOut" class="sqlout" style="display:none"></pre>
-  </section>
+  </div>
+
+  <!-- ABA 4: SEGURANÇA, RBAC, AUDITORIA & OPERAÇÃO -->
+  <div id="pane-security" class="tabpane">
+    <div class="grid2">
+      <section class="panel">
+        <h2>Chaves de API (RBAC: read / ingest / admin)</h2>
+        <div class="row" style="margin-bottom:10px">
+          <div><label>Nome</label><input id="keyName" value="lab-reader" size="16"></div>
+          <div><label>Papel</label><select id="keyRole"><option value="read">read</option><option value="ingest">ingest</option><option value="admin">admin</option></select></div>
+          <button id="btnCreateKey">Criar chave</button>
+          <button id="btnLoadSec" class="sec">↻ Recarregar</button>
+        </div>
+        <div id="newKeyBanner" class="mono" style="margin-bottom:8px"></div>
+        <table><thead><tr><th>ID</th><th>Nome</th><th>Papel</th><th>Criada em</th><th>Status</th></tr></thead>
+        <tbody id="tblKeys"></tbody></table>
+      </section>
+
+      <section class="panel">
+        <h2>Operação &amp; Backup Portátil (.nsdb)</h2>
+        <p class="mono">Empacota catalog.sqlite + WAL + segmentos (.nsg/.nse/.nss) + índices em um único arquivo <code>.nsdb</code> com CRC32 + Zstd.</p>
+        <div class="row">
+          <div><label>Destino (vazio = automático no db)</label><input id="inBackupTo" placeholder="backup.nsdb" size="26"></div>
+          <button id="btnBackup">💾 Gerar arquivo .nsdb</button>
+        </div>
+        <pre id="backupOut" class="sqlout" style="display:none"></pre>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Trilha de Auditoria Clínica (audit_log — append-only imutável)</h2>
+      <div style="max-height:320px;overflow:auto">
+        <table><thead><tr><th>Timestamp</th><th>Ator</th><th>Papel</th><th>Ação</th><th>Recurso</th><th>Resultado</th></tr></thead>
+        <tbody id="tblAudit"></tbody></table>
+      </div>
+    </section>
+  </div>
+
   <p class="mono">UI embutida (ADR-0006) sobre a mesma API da CLI <span class="mono">nsdb</span> · dados reais de <span id="dbpath">—</span></p>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=(n,d=3)=>Number(n).toLocaleString('pt-BR',{maximumFractionDigits:d});
-const api=async(u,o)=>{const r=await fetch(u,o);if(!r.ok)throw new Error((await r.text())||r.status);return r.json()};
+const savedKey=sessionStorage.getItem('nsdb_api_key')||'';
+$('inApiKey').value=savedKey;
+$('inApiKey').addEventListener('change',()=>{sessionStorage.setItem('nsdb_api_key',$('inApiKey').value.trim());refresh()});
+
+const api=async(u,o={})=>{
+  const key=$('inApiKey').value.trim();
+  const headers=Object.assign({},o.headers||{});
+  if(key)headers['Authorization']='Bearer '+key;
+  const r=await fetch(u,Object.assign({},o,{headers}));
+  if(!r.ok)throw new Error((await r.text())||r.status);
+  return r.json();
+};
 function err(e){$('err').textContent=e.message||e}
 const COLORS=['#58a6ff','#3fb950','#d2a8ff','#ffa657','#f778ba','#79c0ff','#56d364','#e3b341'];
-let segs=[],curWindows=[],curMarkers={annotations:[],pulses:[]};
+let segs=[],curWindows=[],curMarkers={annotations:[],pulses:[]},curPhosphenes=[];
 let waveState={series:[],names:[],startNs:0,durNs:1,zoom:1,pan:0};
 let dragging=false,dragX=0,dragPan=0;
+
+// Navegação por abas
+document.querySelectorAll('.tabbtn').forEach(btn=>btn.onclick=()=>{
+  document.querySelectorAll('.tabbtn').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('.tabpane').forEach(p=>p.classList.remove('active'));
+  btn.classList.add('active');
+  $('pane-'+btn.dataset.tab).classList.add('active');
+  if(btn.dataset.tab==='blindsight'||btn.dataset.tab==='neuralink')loadNeuralink().catch(err);
+  if(btn.dataset.tab==='security')loadSecurity().catch(err);
+});
 
 async function loadStatus(){
   const s=await api('/api/status');
   $('dbpath').textContent=s.db_dir;
+  const badges=[];
+  if(s.auth_enabled)badges.push('RBAC');
+  if(s.tls_enabled)badges.push('TLS');
+  $('hdrBadges').textContent='v0.5.0'+(badges.length?' · '+badges.join('+'):'');
   $('cards').innerHTML=[['Sujeitos',s.subjects],['Sessões',s.sessions],['Segmentos',s.segments],
     ['Arquivos WAL',s.wal_files],['WAL (MB)',fmt(s.wal_bytes/1048576,2)],['Segmentos (MB)',fmt(s.segment_bytes/1048576,2)]]
     .map(([l,v])=>`<div class="card"><b>${v}</b><span>${l}</span></div>`).join('');
@@ -169,7 +332,6 @@ function drawWave(){
   const viewFrac=1/zoom;
   const f0=Math.max(0,Math.min(1-viewFrac,pan)), f1=f0+viewFrac;
   const i0=Math.floor(f0*(n-1)), i1=Math.max(i0+2,Math.ceil(f1*(n-1)));
-  // Marcadores verticais de anotações (amarelo) e pulsos de estimulação (rosa)
   const drawMarks=(items,color,lblFn)=>{
     x.strokeStyle=color; x.fillStyle=color; x.font='11px ui-monospace,monospace';
     for(const it of items){
@@ -206,17 +368,14 @@ async function loadSignal(){
   const seq=$('selSegment').value, ch=+($('selChannel').value||0), mode=$('selMode').value, car=$('chkCar').checked?1:0;
   const s=curSeg();
   const totalCh=s?s.blocks.length:1;
-  let url;
   if(mode==='single'&&!car){
-    url=`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channel=${ch}&max_points=1600`;
-    const d=await api(url);
+    const d=await api(`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channel=${ch}&max_points=1600`);
     waveState={series:[d.samples],names:[d.channel_names[d.channel_index]],startNs:d.start_device_ts_ns,durNs:Math.max(1,(d.original_samples/d.sample_rate_hz)*1e9),zoom:1,pan:0};
     $('signalMeta').textContent=`${d.file_name} · canal ${d.channel_names[d.channel_index]} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride}) · RMS ${fmt(d.stats.rms,1)} · clipping ${fmt(d.stats.clipping_ratio*100,2)}%`;
   }else{
     const count=mode==='top8'?Math.min(8,totalCh):(mode==='top4'?Math.min(4,totalCh):1);
     const idxs=mode==='single'?[ch]:Array.from({length:count},(_,i)=>i);
-    url=`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channels=${idxs.join(',')}&car=${car}&max_points=1600`;
-    const d=await api(url);
+    const d=await api(`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channels=${idxs.join(',')}&car=${car}&max_points=1600`);
     waveState={series:d.series,names:d.selected_channels,startNs:d.start_device_ts_ns,durNs:Math.max(1,(d.original_samples/d.sample_rate_hz)*1e9),zoom:1,pan:0};
     $('signalMeta').textContent=`${d.file_name} · ${d.selected_channels.join(', ')} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride})${d.car_applied?' · CAR ativo':''}`;
   }
@@ -228,21 +387,151 @@ function renderBands(bp){
   $('bands').innerHTML=names.map((n,i)=>`<div class="barwrap"><label>${n}</label><div class="bar" style="width:${(bp[i]/mx*55).toFixed(1)}%"></div><span class="mono">${fmt(bp[i],1)}</span></div>`).join('');
 }
 async function loadWindows(){
-  const sess=$('selSession').value; if(!sess){return}
+  const sess=$('selSession').value; if(!sess)return;
   const dur=$('inDur').value,step=$('inStep').value,clip=$('inClip').value,car=$('chkWinCar').checked?1:0;
   const d=await api(`/api/windows?session=${encodeURIComponent(sess)}&duration_s=${dur}&step_s=${step}&max_clipping=${clip}&car=${car}`);
   curWindows=d.windows;
   $('explain').textContent=`EXPLAIN: ${d.explain.segments} segmentos · ${d.explain.blocks_read} blocos lidos · ${d.explain.blocks_pruned} podados por zone map${car?' · CAR':''}`;
-  $('tblWindows').innerHTML=d.windows.map((w,i)=>`<tr class="win" data-i="${i}"><td>${w.segment_seq}</td><td>${w.window_index}</td><td>${w.start_sample}</td><td>${w.channels_used}</td><td>${fmt(w.mean_rms,1)}</td><td>${fmt(w.max_clipping_ratio*100,3)}%</td><td>${fmt(w.bandpower_mean[2],1)}</td></tr>`).join('')||'<tr><td colspan="7">nenhuma janela (critérios de qualidade muito estritos?)</td></tr>';
+  $('tblWindows').innerHTML=d.windows.map((w,i)=>`<tr class="win" data-i="${i}"><td>${w.segment_seq}</td><td>${w.window_index}</td><td>${w.start_sample}</td><td>${w.channels_used}</td><td>${fmt(w.mean_rms,1)}</td><td>${fmt(w.max_clipping_ratio*100,3)}%</td><td>${fmt(w.bandpower_mean[2],1)}</td></tr>`).join('')||'<tr><td colspan="7">nenhuma janela</td></tr>';
   document.querySelectorAll('tr.win').forEach(tr=>tr.onclick=()=>{
     document.querySelectorAll('tr.win').forEach(t=>t.classList.remove('sel'));tr.classList.add('sel');
     renderBands(curWindows[+tr.dataset.i].bandpower_mean);
   });
   if(d.windows.length)renderBands(d.windows[0].bandpower_mean);
 }
+
+// ---------- BLINDSIGHT & NEURALINK N1 ----------
+function drawRetinotopic(phosphenes){
+  const c=$('retino'),x=c.getContext('2d'),W=c.width,H=c.height;
+  x.clearRect(0,0,W,H);
+  const cx=W/2, cy=H/2, maxDeg=15, scale=Math.min(W,H)*0.44/maxDeg;
+  // Anéis concêntricos de excentricidade visual (2°, 5°, 10°, 15°)
+  x.strokeStyle='#222b38'; x.lineWidth=1; x.fillStyle='#6e7681'; x.font='11px ui-monospace,monospace';
+  for(const deg of [2,5,10,15]){
+    x.beginPath(); x.arc(cx,cy,deg*scale,0,Math.PI*2); x.stroke();
+    x.fillText(deg+'°',cx+deg*scale+4,cy-3);
+  }
+  x.beginPath(); x.moveTo(0,cy); x.lineTo(W,cy); x.moveTo(cx,0); x.lineTo(cx,H); x.stroke();
+  x.fillText('Fóvea (0°,0°)',cx+6,cy+14);
+  if(!phosphenes.length){
+    x.fillStyle='#8b949e'; x.font='13px system-ui';
+    x.fillText('Nenhum fosfeno calibrado — use `nsdb phosphene-calibrate` ou `scripts/sim_neuralink_blindsight.py`',16,26);
+    return;
+  }
+  for(const p of phosphenes){
+    const px=cx+p.azimuth_deg*scale, py=cy-p.elevation_deg*scale;
+    const r=Math.max(6,p.size_deg*scale*0.7);
+    const col=p.color_hint==='blue'?'#58a6ff':(p.color_hint==='yellow'?'#e3b341':'#f0f6fc');
+    const g=x.createRadialGradient(px,py,1,px,py,r*1.8);
+    g.addColorStop(0,col); g.addColorStop(1,'rgba(88,166,255,0)');
+    x.fillStyle=g; x.beginPath(); x.arc(px,py,r*1.8,0,Math.PI*2); x.fill();
+    x.fillStyle=col; x.beginPath(); x.arc(px,py,Math.max(3,r*0.45),0,Math.PI*2); x.fill();
+    x.fillStyle='#c9d1d9'; x.font='10px ui-monospace,monospace';
+    x.fillText(`${p.channel_name} (${fmt(p.threshold_ua,0)}µA)`,px+r*0.6+3,py+3);
+  }
+}
+$('retino').addEventListener('mousemove',e=>{
+  if(!curPhosphenes.length)return;
+  const r=$('retino').getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(760/r.width), my=(e.clientY-r.top)*(380/r.height);
+  const cx=380, cy=190, scale=Math.min(760,380)*0.44/15;
+  let best=null, bd=28;
+  for(const p of curPhosphenes){
+    const px=cx+p.azimuth_deg*scale, py=cy-p.elevation_deg*scale;
+    const d=Math.hypot(mx-px,my-py);
+    if(d<bd){bd=d;best=p;}
+  }
+  if(best){
+    $('retinoMeta').textContent=`${best.channel_name} · azimute ${best.azimuth_deg}° · elevação ${best.elevation_deg}° · tamanho ${best.size_deg}° · limiar ${best.threshold_ua} µA · cor ${best.color_hint} · v${best.version} (${best.created_at})`;
+  }
+});
+
+function drawTelemetry(rows){
+  const c=$('teleCanvas'),x=c.getContext('2d'),W=c.width,H=c.height;
+  x.clearRect(0,0,W,H);
+  if(!rows.length){x.fillStyle='#8b949e';x.font='13px system-ui';x.fillText('Sem registros de telemetria nesta sessão',16,26);return}
+  const plot=(vals,color,minV,maxV,lbl,yLbl)=>{
+    x.strokeStyle=color; x.lineWidth=2; x.beginPath();
+    vals.forEach((v,i)=>{
+      const px=rows.length===1?W/2:24+(i/(rows.length-1))*(W-48);
+      const py=H-22-((v-minV)/Math.max(1e-6,maxV-minV))*(H-44);
+      i?x.lineTo(px,py):x.moveTo(px,py);
+    });
+    x.stroke();
+    x.fillStyle=color; x.font='11px ui-monospace,monospace'; x.fillText(lbl,10,yLbl);
+  };
+  plot(rows.map(r=>r.temp_c??37),'#f85149',35,41,'● Temp (°C, 35–41)',16);
+  plot(rows.map(r=>r.battery_pct??100),'#3fb950',0,100,'● Bateria (%, 0–100)',32);
+  plot(rows.map(r=>(r.ble_packet_loss??0)*100),'#d29922',0,10,'● Perda BLE (%, 0–10)',48);
+}
+
+async function loadNeuralink(){
+  const sess=$('selSession').value||'';
+  const rig=$('selRig').value||'';
+  const asOf=$('inAsOf').value.trim();
+  const qs=new URLSearchParams();
+  if(sess)qs.set('session',sess);
+  if(rig)qs.set('rig',rig);
+  if(asOf)qs.set('as_of',asOf);
+  const d=await api('/api/neuralink/overview?'+qs.toString());
+  if(d.rigs&&d.rigs.length){
+    const cur=rig||d.rig_id||'';
+    $('selRig').innerHTML=d.rigs.map(r=>`<option value="${r.rig_id}"${r.rig_id===cur?' selected':''}>${r.rig_id} · ${r.name||''}</option>`).join('');
+  }
+  curPhosphenes=d.phosphenes||[];
+  drawRetinotopic(curPhosphenes);
+  $('tblPhosphenes').innerHTML=curPhosphenes.map(p=>`<tr><td>${p.channel_name}</td><td>${fmt(p.azimuth_deg,2)}</td><td>${fmt(p.elevation_deg,2)}</td><td>${fmt(p.size_deg,2)}</td><td>${fmt(p.threshold_ua,1)}</td><td>v${p.version}</td></tr>`).join('')||'<tr><td colspan="6">nenhum fosfeno</td></tr>';
+  $('tblTrials').innerHTML=(d.trials||[]).map(t=>`<tr><td>${t.trial_id}</td><td>${t.task_type}</td><td class="${t.correct===true?'ok':(t.correct===false?'bad':'')}">${t.correct===null?'—':(t.correct?'✓':'✗')}</td><td>${t.reaction_time_ms!=null?fmt(t.reaction_time_ms,1):'—'}</td><td>${t.bps!=null?fmt(t.bps,2):'—'}</td><td>${t.phosphene_map_version??'—'}</td><td class="mono">${t.stimulus_json}</td></tr>`).join('')||'<tr><td colspan="7">nenhum ensaio registrado</td></tr>';
+
+  // Eletrodos: último estado por canal
+  const eh=d.electrode_health||[];
+  const latest=new Map();
+  for(const h of eh)latest.set(h.channel_name,h);
+  const counts={active:0,noisy:0,retracted:0,disabled:0};
+  latest.forEach(h=>{counts[h.status]=(counts[h.status]||0)+1});
+  $('elecSummary').textContent=`Total canais monitorados: ${latest.size} · active: ${counts.active} · noisy: ${counts.noisy} · retracted: ${counts.retracted} · disabled: ${counts.disabled}`;
+  $('elecGrid').innerHTML=Array.from(latest.values()).map(h=>`<div class="elec-tile ${h.status}"><b>${h.channel_name}</b><br>${h.impedance_kohm!=null?fmt(h.impedance_kohm,0)+' kΩ':'—'}<br>SNR ${h.snr_db!=null?fmt(h.snr_db,1)+' dB':'—'}</div>`).join('')||'<span class="mono">nenhuma medição de eletrodo registrada</span>';
+  $('tblElecHealth').innerHTML=eh.map(h=>`<tr><td>${h.channel_name}</td><td>${h.measured_at}</td><td>${h.impedance_kohm!=null?fmt(h.impedance_kohm,1):'—'}</td><td>${h.snr_db!=null?fmt(h.snr_db,1):'—'}</td><td><span class="badge ${h.status==='active'?'ok':(h.status==='retracted'?'bad':'warn')}">${h.status}</span></td></tr>`).join('')||'<tr><td colspan="5">—</td></tr>';
+
+  const tel=d.telemetry||[];
+  drawTelemetry(tel);
+  $('tblTelemetry').innerHTML=tel.map(t=>`<tr><td>${fmt(t.device_ts_ns/1e9,2)}</td><td>${t.temp_c!=null?fmt(t.temp_c,2):'—'}</td><td>${t.battery_pct!=null?fmt(t.battery_pct,1):'—'}</td><td>${t.ble_packet_loss!=null?fmt(t.ble_packet_loss*100,2):'—'}</td><td>${t.charging_state}</td></tr>`).join('')||'<tr><td colspan="5">—</td></tr>';
+  $('tblEventSegs').innerHTML=(d.event_segments||[]).map(s=>`<tr><td><span class="badge">${s.kind.toUpperCase()}</span></td><td class="mono">${s.path}</td><td>${s.item_count}</td><td>${s.max_shannon_k!=null?fmt(s.max_shannon_k,3):'—'}</td><td>${s.any_unsafe?'<span class="badge bad">UNSAFE</span>':'<span class="badge ok">SAFE</span>'}</td><td>${fmt(s.bytes_compressed/1024,1)} KB</td></tr>`).join('')||'<tr><td colspan="6">nenhum segmento .nse/.nss</td></tr>';
+}
+
+$('btnStimCheck').onclick=async()=>{try{$('err').textContent='';
+  const r=await api('/api/neuralink/stim-check',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({phase1_ua:+$('stP1Ua').value,phase1_us:+$('stP1Us').value,phase2_ua:+$('stP2Ua').value,phase2_us:+$('stP2Us').value,area_um2:+$('stArea').value})});
+  const cls=r.safe_shannon?'ok':'bad';
+  $('stimResult').innerHTML=`<span class="badge ${cls}">${r.safe_shannon?'SEGURO (k ≤ 1.85)':'INSEGURO — FORA DO LIMITE'}</span><br>Shannon k = <b>${fmt(r.shannon_k,3)}</b> · Carga fase 1 = ${fmt(r.charge_phase1_nc,2)} nC · Carga líquida = ${fmt(r.net_charge_nc,3)} nC · Densidade = ${fmt(r.charge_density_uc_cm2,1)} µC/cm² · Balanceado: ${r.charge_balanced?'sim':'NÃO'}`;
+}catch(e){err(e)}};
+
+// ---------- SEGURANÇA & OPERAÇÃO ----------
+async function loadSecurity(){
+  const [keys,aud]=await Promise.all([
+    api('/api/auth/keys').catch(()=>[]),
+    api('/api/audit?limit=50').catch(()=>[])
+  ]);
+  $('tblKeys').innerHTML=keys.map(k=>`<tr><td class="mono">${k.key_id}</td><td>${k.name}</td><td><span class="badge">${k.role}</span></td><td>${k.created_at}</td><td>${k.revoked_at?'<span class="badge bad">revogada</span>':'<span class="badge ok">ativa</span>'}</td></tr>`).join('')||'<tr><td colspan="5">nenhuma chave cadastrada (modo aberto local)</td></tr>';
+  $('tblAudit').innerHTML=aud.map(a=>`<tr><td class="mono">${a.ts}</td><td class="mono">${a.actor_id}</td><td>${a.role}</td><td>${a.action}</td><td class="mono">${a.resource}</td><td><span class="badge ${a.outcome==='ok'?'ok':'bad'}">${a.outcome}</span></td></tr>`).join('')||'<tr><td colspan="6">nenhum evento auditado ainda</td></tr>';
+}
+$('btnCreateKey').onclick=async()=>{try{$('err').textContent='';
+  const r=await api('/api/auth/keys',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:$('keyName').value,role:$('keyRole').value})});
+  $('newKeyBanner').innerHTML=`<span class="ok">Chave criada (salve agora — não será exibida novamente):</span> <code>${r.secret}</code>`;
+  await loadSecurity();
+}catch(e){err(e)}};
+$('btnBackup').onclick=async()=>{try{$('err').textContent='';
+  const r=await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({to:$('inBackupTo').value.trim()})});
+  $('backupOut').style.display='block';
+  $('backupOut').textContent=JSON.stringify(r,null,2);
+  await loadSecurity();
+}catch(e){err(e)}};
+
 async function refresh(){try{$('err').textContent='';await loadStatus();await loadSessions()}catch(e){err(e)}}
 
-// Zoom (wheel) e pan (drag) no canvas principal
+// Zoom (wheel) e pan (drag)
 $('wave').addEventListener('wheel',e=>{
   e.preventDefault();
   const factor=e.deltaY<0?1.35:1/1.35;
@@ -265,7 +554,7 @@ window.addEventListener('mousemove',e=>{
 });
 $('btnResetZoom').onclick=()=>{waveState.zoom=1;waveState.pan=0;drawWave()};
 
-// Osciloscópio live: WebSocket RFC 6455 direto no RingBuffer (<1ms) com fallback SSE
+// Osciloscópio live: WebSocket RFC 6455 com ?token= opcional + fallback SSE
 let liveConn=null,scopePts=[];
 function drawScope(){
   const c=$('scope'),x=c.getContext('2d'),W=c.width,H=c.height;
@@ -290,13 +579,15 @@ $('btnLive').onclick=()=>{
   const sess=$('selSession').value; if(!sess)return;
   scopePts=[]; $('scope').style.display='block';
   $('btnLive').textContent='⏹ Parar live osciloscópio';
+  const key=$('inApiKey').value.trim();
+  const tok=key?'&token='+encodeURIComponent(key):'';
   const wsProto=location.protocol==='https:'?'wss:':'ws:';
-  const ws=new WebSocket(`${wsProto}//${location.host}/api/ws/live?session=${encodeURIComponent(sess)}`);
+  const ws=new WebSocket(`${wsProto}//${location.host}/api/ws/live?session=${encodeURIComponent(sess)}${tok}`);
   liveConn=ws;
   ws.onmessage=e=>onLiveFrame(e.data,'WS');
   ws.onerror=()=>{
     if(liveConn!==ws)return;
-    const es=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
+    const es=new EventSource(`/api/stream/tail?session=${encodeURIComponent(sess)}${tok}`);
     liveConn=es;
     es.onmessage=e=>onLiveFrame(e.data,'SSE');
     es.onerror=()=>{$('liveLog').textContent='stream desconectado'};
@@ -319,6 +610,8 @@ $('btnSql').onclick=async()=>{try{$('err').textContent='';
   $('sqlOut').style.display='block'; $('sqlOut').textContent=d.result;
   }catch(e){err(e)}};
 $('btnRefresh').onclick=refresh;
+$('btnLoadNeuralink').onclick=()=>loadNeuralink().catch(err);
+$('btnLoadSec').onclick=()=>loadSecurity().catch(err);
 $('btnSignal').onclick=()=>loadSignal().catch(err);
 $('btnWindows').onclick=()=>loadWindows().catch(err);
 $('selSession').onchange=loadSegments;

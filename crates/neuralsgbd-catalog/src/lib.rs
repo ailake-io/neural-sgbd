@@ -183,6 +183,172 @@ pub struct StreamRow {
     pub metadata_json: String,
 }
 
+/// Papel de acesso RBAC (`read` < `ingest` < `admin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Read,
+    Ingest,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Read => "read",
+            Role::Ingest => "ingest",
+            Role::Admin => "admin",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" | "reader" => Some(Role::Read),
+            "ingest" | "write" | "writer" => Some(Role::Ingest),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+    pub fn allows(self, required: Role) -> bool {
+        match (self, required) {
+            (Role::Admin, _) => true,
+            (Role::Ingest, Role::Read | Role::Ingest) => true,
+            (Role::Read, Role::Read) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Metadados de chave de API (o segredo nunca é armazenado nem exposto; apenas hash SHA-256).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyRow {
+    pub key_id: String,
+    pub name: String,
+    pub role: String,
+    pub created_at: String,
+    pub revoked_at: Option<String>,
+}
+
+/// Entrada da trilha de auditoria clínica (append-only, imutável via triggers SQLite).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRow {
+    pub audit_id: String,
+    pub ts: String,
+    pub actor_id: String,
+    pub role: String,
+    pub action: String,
+    pub resource: String,
+    pub outcome: String,
+    pub detail_json: String,
+}
+
+/// SHA-256 puro (RFC 6234) sem dependências externas — usado para hashes de API keys.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        let vals = [a, b, c, d, e, f, g, hh];
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(vals[i]);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Comparação em tempo constante para segredos/hashes.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn random_entropy_hex(n_hex: usize) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(1);
+    let mut seed = Vec::with_capacity(96);
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            seed.extend_from_slice(&buf);
+        }
+    }
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(CTR.fetch_add(1, Ordering::Relaxed));
+        seed.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    seed.extend_from_slice(&now.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    let hex = sha256_hex(&seed);
+    hex[..n_hex.min(hex.len())].to_string()
+}
+
 /// Índice de segmentos binários de eventos (`.nse` spikes / `.nss` estimulação Blindsight).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventSegmentRow {
@@ -388,6 +554,29 @@ CREATE TABLE IF NOT EXISTS event_segments (
     bytes_compressed   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evseg_session ON event_segments(session_id, kind, seq);
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id     TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    key_hash   TEXT NOT NULL UNIQUE,
+    role       TEXT NOT NULL CHECK (role IN ('read', 'ingest', 'admin')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    audit_id    TEXT PRIMARY KEY,
+    ts          TEXT NOT NULL DEFAULT (datetime('now')),
+    actor_id    TEXT NOT NULL,
+    role        TEXT NOT NULL DEFAULT '',
+    action      TEXT NOT NULL,
+    resource    TEXT NOT NULL DEFAULT '',
+    outcome     TEXT NOT NULL DEFAULT 'ok',
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log é append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
+BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log é append-only'); END;
 "#;
 
 /// Migrações aditivas idempotentes (bancos criados antes das colunas de área/thread).
@@ -1114,6 +1303,138 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn list_rigs(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT rig_id, name FROM sensor_rigs ORDER BY rig_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Remove ponteiros de segmentos e event_segments de uma sessão expirada (retenção).
+    /// Retorna os caminhos relativos dos arquivos que podem ser removidos do disco.
+    pub fn prune_session_segments(&self, session_id: &str) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT path FROM segments WHERE session_id=?1")?;
+            for r in stmt.query_map(params![session_id], |r| r.get::<_, String>(0))? {
+                paths.push(r?);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare("SELECT path FROM event_segments WHERE session_id=?1")?;
+            for r in stmt.query_map(params![session_id], |r| r.get::<_, String>(0))? {
+                paths.push(r?);
+            }
+        }
+        self.conn.execute("DELETE FROM segments WHERE session_id=?1", params![session_id])?;
+        self.conn.execute("DELETE FROM event_segments WHERE session_id=?1", params![session_id])?;
+        Ok(paths)
+    }
+
+    // ---------- Segurança: API keys (RBAC) + Audit Log append-only ----------
+
+    /// Cria uma chave de API com papel RBAC (`read` | `ingest` | `admin`).
+    /// Retorna `(metadados, segredo_plaintext)` — o segredo só é retornado nesta chamada.
+    pub fn create_api_key(&self, name: &str, role: Role) -> Result<(ApiKeyRow, String)> {
+        let key_id = format!("key-{}", random_entropy_hex(12));
+        let secret = format!("nsdb_{}", random_entropy_hex(48));
+        let hash = sha256_hex(secret.as_bytes());
+        self.conn.execute(
+            "INSERT INTO api_keys(key_id, name, key_hash, role) VALUES(?1, ?2, ?3, ?4)",
+            params![key_id, name, hash, role.as_str()],
+        )?;
+        let row = self.conn.query_row(
+            "SELECT key_id, name, role, created_at, revoked_at FROM api_keys WHERE key_id=?1",
+            params![key_id],
+            |r| Ok(ApiKeyRow {
+                key_id: r.get(0)?, name: r.get(1)?, role: r.get(2)?,
+                created_at: r.get(3)?, revoked_at: r.get(4)?,
+            }),
+        )?;
+        Ok((row, secret))
+    }
+
+    pub fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key_id, name, role, created_at, revoked_at FROM api_keys ORDER BY created_at DESC"
+        )?;
+        let rows = stmt.query_map([], |r| Ok(ApiKeyRow {
+            key_id: r.get(0)?, name: r.get(1)?, role: r.get(2)?,
+            created_at: r.get(3)?, revoked_at: r.get(4)?,
+        }))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn revoke_api_key(&self, key_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE api_keys SET revoked_at=datetime('now') WHERE key_id=?1 AND revoked_at IS NULL",
+            params![key_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn has_active_api_keys(&self) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn verify_api_key(&self, secret: &str) -> Result<Option<ApiKeyRow>> {
+        let candidate_hash = sha256_hex(secret.as_bytes());
+        let mut stmt = self.conn.prepare(
+            "SELECT key_id, name, key_hash, role, created_at, revoked_at FROM api_keys WHERE revoked_at IS NULL"
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stored_hash: String = r.get(2)?;
+            if constant_time_eq(stored_hash.as_bytes(), candidate_hash.as_bytes()) {
+                return Ok(Some(ApiKeyRow {
+                    key_id: r.get(0)?,
+                    name: r.get(1)?,
+                    role: r.get(3)?,
+                    created_at: r.get(4)?,
+                    revoked_at: r.get(5)?,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Registra evento imutável na trilha de auditoria (`audit_log`).
+    pub fn append_audit(
+        &self,
+        actor_id: &str,
+        role: &str,
+        action: &str,
+        resource: &str,
+        outcome: &str,
+        detail_json: &str,
+    ) -> Result<String> {
+        let id = format!("aud-{}", random_entropy_hex(16));
+        self.conn.execute(
+            "INSERT INTO audit_log(audit_id, actor_id, role, action, resource, outcome, detail_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, actor_id, role, action, resource, outcome, detail_json],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_audit(&self, limit: usize, action: Option<&str>) -> Result<Vec<AuditRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT audit_id, ts, actor_id, role, action, resource, outcome, detail_json
+             FROM audit_log
+             WHERE (?1 IS NULL OR action=?1)
+             ORDER BY rowid DESC LIMIT ?2"
+        )?;
+        let rows = stmt.query_map(params![action, limit as i64], |r| Ok(AuditRow {
+            audit_id: r.get(0)?, ts: r.get(1)?, actor_id: r.get(2)?, role: r.get(3)?,
+            action: r.get(4)?, resource: r.get(5)?, outcome: r.get(6)?, detail_json: r.get(7)?,
+        }))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn counts(&self) -> Result<(i64, i64, i64)> {
         let q = |t: &str| -> Result<i64> {
             Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0))?)
@@ -1321,5 +1642,45 @@ mod tests {
             bytes_raw: 4000, bytes_compressed: 900,
         }).unwrap();
         assert_eq!(c.list_event_segments(Some("sess1"), Some("nss")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sha256_rbac_api_keys_e_audit_append_only() {
+        // Vetor oficial FIPS 180-4 para "abc"
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(Role::Admin.allows(Role::Read));
+        assert!(Role::Admin.allows(Role::Ingest));
+        assert!(Role::Ingest.allows(Role::Read));
+        assert!(!Role::Ingest.allows(Role::Admin));
+        assert!(!Role::Read.allows(Role::Ingest));
+
+        let c = setup();
+        assert!(!c.has_active_api_keys().unwrap());
+        let (k_read, secret_read) = c.create_api_key("leitor-lab", Role::Read).unwrap();
+        let (k_adm, secret_adm) = c.create_api_key("admin-clinico", Role::Admin).unwrap();
+        assert!(secret_read.starts_with("nsdb_"));
+        assert!(c.has_active_api_keys().unwrap());
+        assert_eq!(c.list_api_keys().unwrap().len(), 2);
+
+        let v = c.verify_api_key(&secret_read).unwrap().unwrap();
+        assert_eq!(v.key_id, k_read.key_id);
+        assert_eq!(v.role, "read");
+        assert!(c.verify_api_key("nsdb_errada").unwrap().is_none());
+
+        assert!(c.revoke_api_key(&k_read.key_id).unwrap());
+        assert!(c.verify_api_key(&secret_read).unwrap().is_none());
+        assert!(c.verify_api_key(&secret_adm).unwrap().is_some());
+        assert_eq!(k_adm.role, "admin");
+
+        // Audit log append-only com triggers anti-UPDATE/DELETE
+        c.append_audit(&k_adm.key_id, "admin", "auth.create_key", &k_read.key_id, "ok", "{}").unwrap();
+        let logs = c.list_audit(10, None).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].action, "auth.create_key");
+        assert!(c.conn.execute("UPDATE audit_log SET outcome='tampered'", []).is_err());
+        assert!(c.conn.execute("DELETE FROM audit_log", []).is_err());
     }
 }
