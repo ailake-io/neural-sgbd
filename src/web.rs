@@ -3,6 +3,7 @@
 //! a mesma camada da CLI: zero lógica duplicada, zero mock.
 
 use crate::service;
+use neuralsgbd_storage::SegmentReader;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -71,8 +72,8 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
     Ok(())
 }
 
-/// SSE contínuo: emite os últimos frames e depois cada frame novo do WAL
-/// da sessão (poll 200ms). Encerra quando o cliente desconecta.
+/// SSE contínuo: emite os últimos frames e depois só os bytes novos do WAL
+/// a partir do último offset válido (leitura incremental O(novos bytes)).
 fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut TcpStream) {
     let session = q(params, "session", "").to_string();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
@@ -80,10 +81,12 @@ fn stream_tail_sse(db: &PathBuf, params: &HashMap<String, String>, stream: &mut 
         return;
     }
     let mut last_seq: i64 = -1;
+    let mut offset: u64 = 0;
     let mut last_ping = std::time::Instant::now();
     loop {
-        match service::tail_frames(db, &session, 50) {
-            Ok(frames) => {
+        match service::tail_frames_since(db, &session, offset, 50) {
+            Ok((frames, new_offset)) => {
+                offset = new_offset;
                 for f in &frames {
                     if f.seq as i64 > last_seq {
                         last_seq = f.seq as i64;
@@ -121,29 +124,74 @@ pub struct ServerState {
     pub peers: Vec<String>,
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_content_length(head: &str) -> usize {
+    header_val(head, "content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn header_val(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
+}
+
+/// Lê cabeçalho e corpo HTTP em bytes crus (evita corrupção de UTF-8 multi-byte
+/// ou payloads binários e respeita exatamente `Content-Length`).
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Vec<u8>)>> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() > 64 * 1024 {
+            anyhow::bail!("cabeçalho HTTP excede 64 KiB");
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let content_length = parse_content_length(&head);
+    if content_length > MAX_HTTP_BODY_BYTES {
+        anyhow::bail!("corpo HTTP excede limite ({content_length} bytes)");
+    }
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_length.min(1024 * 1024));
+    body.extend_from_slice(&raw[body_start..]);
+    while body.len() < content_length {
+        let to_read = (content_length - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(k) => body.extend_from_slice(&chunk[..k]),
+            Err(_) => break,
+        }
+    }
+    if content_length > 0 && body.len() > content_length {
+        body.truncate(content_length);
+    }
+    Ok(Some((head, body)))
+}
+
 fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
     let db = state.db.clone();
     let peers = state.peers.clone();
     let node_id = state.node_id.clone();
-    let mut buf = [0u8; 65536];
-    let n = stream.read(&mut buf)?;
-    if n == 0 { return Ok(()); }
-    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let mut parts = raw.splitn(2, "\r\n\r\n");
-    let head = parts.next().unwrap_or("");
-    let mut body = parts.next().unwrap_or("").to_string();
-    // body pode continuar além do primeiro read em requisições maiores
-    let content_length: usize = head.lines()
-        .find_map(|l| l.to_ascii_lowercase().starts_with("content-length:").then(|| l.split(':').nth(1).map(|v| v.trim().parse().unwrap_or(0))))
-        .flatten().unwrap_or(0);
-    while body.len() < content_length {
-        let mut more = [0u8; 8192];
-        match stream.read(&mut more) {
-            Ok(0) => break,
-            Ok(k) => body.push_str(&String::from_utf8_lossy(&more[..k])),
-            Err(_) => break,
-        }
-    }
+    let Some((head, body_bytes)) = read_http_request(&mut stream)? else {
+        return Ok(());
+    };
+    let body = String::from_utf8_lossy(&body_bytes);
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("GET");
     let target = first.next().unwrap_or("/");
@@ -188,6 +236,14 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
                 service::import_segment_bytes(&db, file_name, &data, session, subject, protocol)?;
                 Ok(json!({"ok": true}))
             }
+            ("POST", "/api/internal/replicate-segment-bin") => {
+                let file_name = header_val(&head, "x-nsdb-file").unwrap_or_default();
+                let session = header_val(&head, "x-nsdb-session").unwrap_or_default();
+                let subject = header_val(&head, "x-nsdb-subject").unwrap_or_else(|| "cluster".into());
+                let protocol = header_val(&head, "x-nsdb-protocol").unwrap_or_else(|| "CLUSTER_REPLICA".into());
+                service::import_segment_bytes(&db, &file_name, &body_bytes, &session, &subject, &protocol)?;
+                Ok(json!({"ok": true}))
+            }
             ("GET", "/api/sessions") => {
                 let catalog = neuralsgbd_catalog::Catalog::open(&db)?;
                 let subjects = catalog.list_subjects()?;
@@ -202,19 +258,75 @@ fn handle(state: ServerState, mut stream: TcpStream) -> Result<()> {
             ("GET", "/api/signal") => {
                 let session = q(&params, "session", "");
                 let seq: u64 = q(&params, "seq", "0").parse().unwrap_or(0);
-                let channel: usize = q(&params, "channel", "0").parse().unwrap_or(0);
                 let max_points: usize = q(&params, "max_points", "1200").parse().unwrap_or(1200);
-                Ok(serde_json::to_value(service::signal_view(&db, session, seq, Some(channel), None, max_points)?)?)
+                let car = matches!(q(&params, "car", "0"), "1" | "true");
+                if let Some(ch_list) = params.get("channels") {
+                    let idxs: Vec<usize> = ch_list
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
+                    Ok(serde_json::to_value(service::signal_view_multi(&db, session, seq, &idxs, max_points, car)?)?)
+                } else if car {
+                    let channel: usize = q(&params, "channel", "0").parse().unwrap_or(0);
+                    Ok(serde_json::to_value(service::signal_view_multi(&db, session, seq, &[channel], max_points, true)?)?)
+                } else {
+                    let channel: usize = q(&params, "channel", "0").parse().unwrap_or(0);
+                    Ok(serde_json::to_value(service::signal_view(&db, session, seq, Some(channel), None, max_points)?)?)
+                }
+            }
+            ("GET", "/api/annotations") => {
+                let session = q(&params, "session", "");
+                let catalog = neuralsgbd_catalog::Catalog::open(&db)?;
+                let annotations = catalog.list_annotations(session)?;
+                let pulses = catalog.list_pulses(session)?;
+                Ok(json!({"annotations": annotations, "pulses": pulses}))
             }
             ("GET", "/api/windows") => {
                 let session = q(&params, "session", "");
                 let dur: f64 = q(&params, "duration_s", "1").parse().unwrap_or(1.0);
                 let step: f64 = q(&params, "step_s", "1").parse().unwrap_or(1.0);
                 let clip: f64 = q(&params, "max_clipping", "0.01").parse().unwrap_or(0.01);
+                let car = matches!(q(&params, "car", "0"), "1" | "true");
+                let exclude: Vec<String> = q(&params, "exclude", "EOG")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 if params.contains_key("peers") && !peers.is_empty() {
                     Ok(serde_json::to_value(cluster_query_windows(&db, &peers, session, dur, step, clip)?)?)
                 } else {
-                    Ok(serde_json::to_value(service::query_windows(&db, session, dur, step, clip)?)?)
+                    let opts = service::QueryWindowsOpts {
+                        duration_s: dur,
+                        step_s: step,
+                        max_clipping: clip,
+                        car,
+                        exclude_car: exclude,
+                        ..Default::default()
+                    };
+                    Ok(serde_json::to_value(service::query_windows_with_opts(&db, session, &opts)?)?)
+                }
+            }
+            ("POST", "/api/compact") => {
+                Ok(serde_json::to_value(service::compact_wals(&db)?)?)
+            }
+            ("POST", "/api/sql") => {
+                let b: Value = serde_json::from_str(&body).context("JSON inválido em /api/sql")?;
+                let query = b["query"].as_str().unwrap_or("").trim();
+                if query.is_empty() {
+                    anyhow::bail!("campo 'query' vazio");
+                }
+                #[cfg(feature = "datafusion")]
+                {
+                    let rt = tokio::runtime::Runtime::new()?;
+                    let out = rt.block_on(neuralsgbd_datafusion::run_sql(&db, query))?;
+                    Ok(json!({"result": out, "engine": "datafusion"}))
+                }
+                #[cfg(not(feature = "datafusion"))]
+                {
+                    Ok(json!({
+                        "result": "SQL completo via navegador requer build com --features datafusion.\nUse os controles acima ou recompile com: cargo build --release --features datafusion",
+                        "engine": "lite"
+                    }))
                 }
             }
             ("POST", "/api/ingest-synthetic") => {
@@ -353,7 +465,37 @@ pub fn http_request(peer: &str, method: &str, path: &str, body: Option<&str>) ->
     Ok((status, body_text))
 }
 
-/// Replica todos os segmentos da sessão para cada peer (ADR-0007).
+/// Envia um payload binário cru (`application/octet-stream`) para um peer,
+/// evitando overhead de Base64 (+33% de rede) e serialização JSON.
+fn http_post_bytes(
+    peer: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, String)> {
+    use std::io::Read as _;
+    let hp = peer.trim_end_matches('/').strip_prefix("http://").unwrap_or(peer.trim_end_matches('/'));
+    let mut stream = TcpStream::connect(hp).with_context(|| format!("conectar ao peer {peer}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for &(k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(body)?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body_text = text.splitn(2, "\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((status, body_text))
+}
+
+/// Replica todos os segmentos da sessão para cada peer em binário cru (ADR-0007).
 /// Retorna o nº de (segmento × peer) replicados.
 pub fn replicate_segments(db: &PathBuf, session_id: &str, subject_id: &str, protocol: &str, peers: &[String]) -> Result<usize> {
     let catalog = neuralsgbd_catalog::Catalog::open(db)?;
@@ -361,15 +503,16 @@ pub fn replicate_segments(db: &PathBuf, session_id: &str, subject_id: &str, prot
     let mut count = 0usize;
     for seg in &segs {
         let bytes = std::fs::read(service::resolve_segment_path(db, &seg.path))?;
-        let payload = json!({
-            "file_name": seg.file_name, "session_id": session_id,
-            "subject_id": subject_id, "protocol": protocol,
-            "data_b64": b64_encode(&bytes),
-        }).to_string();
+        let hdrs = [
+            ("X-NSDB-File", seg.file_name.as_str()),
+            ("X-NSDB-Session", session_id),
+            ("X-NSDB-Subject", subject_id),
+            ("X-NSDB-Protocol", protocol),
+        ];
         for peer in peers {
             // peer fora do ar NÃO derruba a operação já concluída localmente:
             // registra e segue (resync posterior via `nsdb replicate`).
-            match http_request(peer, "POST", "/api/internal/replicate-segment", Some(&payload)) {
+            match http_post_bytes(peer, "/api/internal/replicate-segment-bin", &hdrs, &bytes) {
                 Ok((200, _)) => count += 1,
                 Ok((status, _)) => eprintln!("cluster: peer {peer} respondeu {status}"),
                 Err(e) => eprintln!("cluster: peer {peer} indisponível ({e:#}) — resync com `nsdb replicate`"),
@@ -379,7 +522,60 @@ pub fn replicate_segments(db: &PathBuf, session_id: &str, subject_id: &str, prot
     Ok(count)
 }
 
-/// Consulta fan-out: local + cada peer, mescladas e deduplicadas.
+/// Placement distribuído por shard: para cada segmento, `targets[shard]`
+/// decide o dono — `None` = fica neste nó; `Some(url)` = replica p/ o peer
+/// e **move** (apaga a cópia local só após o peer confirmar 200).
+/// Retorna (movidos, mantidos, falhas).
+pub fn replicate_sharded(
+    db: &PathBuf,
+    session_id: &str,
+    subject_id: &str,
+    protocol: &str,
+    targets: &[Option<String>],
+) -> Result<(usize, usize, usize)> {
+    let catalog = neuralsgbd_catalog::Catalog::open(db)?;
+    let segs = catalog.list_segments(Some(session_id))?;
+    let (mut moved, mut kept, mut failed) = (0usize, 0usize, 0usize);
+    for seg in &segs {
+        let shard = {
+            let path = service::resolve_segment_path(db, &seg.path);
+            match SegmentReader::open(&path) {
+                Ok(r) => r.header.shard_index as usize,
+                Err(_) => 0,
+            }
+        };
+        let target: Option<&String> = targets.get(shard).and_then(|t| t.as_ref());
+        let Some(peer) = target else {
+            kept += 1;
+            continue;
+        };
+        let bytes = std::fs::read(service::resolve_segment_path(db, &seg.path))?;
+        let hdrs = [
+            ("X-NSDB-File", seg.file_name.as_str()),
+            ("X-NSDB-Session", session_id),
+            ("X-NSDB-Subject", subject_id),
+            ("X-NSDB-Protocol", protocol),
+        ];
+        match http_post_bytes(peer, "/api/internal/replicate-segment-bin", &hdrs, &bytes) {
+            Ok((200, _)) => {
+                let _ = std::fs::remove_file(service::resolve_segment_path(db, &seg.path));
+                let _ = catalog.delete_segment(&seg.segment_id);
+                moved += 1;
+            }
+            Ok((status, _)) => {
+                eprintln!("placement: peer {peer} respondeu {status}");
+                failed += 1;
+            }
+            Err(e) => {
+                eprintln!("placement: peer {peer} indisponível ({e:#}); cópia local mantida");
+                failed += 1;
+            }
+        }
+    }
+    Ok((moved, kept, failed))
+}
+
+/// Consulta fan-out paralela: local + cada peer em paralelo, mescladas e deduplicadas.
 pub fn cluster_query_windows(
     db: &PathBuf,
     peers: &[String],
@@ -388,20 +584,34 @@ pub fn cluster_query_windows(
     step: f64,
     clip: f64,
 ) -> Result<service::QueryWindowsResult> {
-    let local = service::query_windows(db, session, dur, step, clip)?;
-    let mut peer_results = Vec::new();
-    for peer in peers {
-        let path = format!("/api/windows?session={session}&duration_s={dur}&step_s={step}&max_clipping={clip}");
-        match http_request(peer, "GET", &path, None) {
-            Ok((200, body)) => {
-                if let Ok(r) = serde_json::from_str::<service::QueryWindowsResult>(&body) {
-                    peer_results.push(r);
-                }
+    let path = format!("/api/windows?session={session}&duration_s={dur}&step_s={step}&max_clipping={clip}");
+    let (local, peer_results) = std::thread::scope(|scope| -> Result<(service::QueryWindowsResult, Vec<service::QueryWindowsResult>)> {
+        let handles: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                let path = path.as_str();
+                scope.spawn(move || match http_request(peer, "GET", path, None) {
+                    Ok((200, body)) => serde_json::from_str::<service::QueryWindowsResult>(&body).ok(),
+                    Ok((st, _)) => {
+                        eprintln!("cluster: peer {peer} respondeu {st}");
+                        None
+                    }
+                    Err(e) => {
+                        eprintln!("cluster: peer {peer} indisponível: {e:#}");
+                        None
+                    }
+                })
+            })
+            .collect();
+        let local = service::query_windows(db, session, dur, step, clip)?;
+        let mut results = Vec::new();
+        for h in handles {
+            if let Ok(Some(r)) = h.join() {
+                results.push(r);
             }
-            Ok((st, _)) => eprintln!("cluster: peer {peer} respondeu {st}"),
-            Err(e) => eprintln!("cluster: peer {peer} indisponível: {e:#}"),
         }
-    }
+        Ok((local, results))
+    })?;
     Ok(service::merge_cluster_windows(local, &peer_results))
 }
 
@@ -415,5 +625,20 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
         }
         assert_eq!(b64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn http_header_e_content_length_bytes() {
+        let payload = "ação-🧠-teste";
+        let req = format!(
+            "POST /api/assessments HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let raw = req.as_bytes();
+        let end = find_header_end(raw).unwrap();
+        let head = std::str::from_utf8(&raw[..end]).unwrap();
+        assert_eq!(parse_content_length(head), payload.len());
+        assert_eq!(&raw[end + 4..], payload.as_bytes());
     }
 }

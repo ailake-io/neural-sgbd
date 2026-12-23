@@ -2,16 +2,27 @@ mod service;
 mod web;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use neuralsgbd_catalog::Catalog;
+use std::io::IsTerminal;
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
+    Csv,
+}
 
 #[derive(Parser)]
 #[command(name = "nsdb", version, about = "Neural-SGBD — SGBD nativo para neurodados/BCI (motor HTAP multi-modal)")]
 struct Cli {
-    /// Diretório do banco (catalog.sqlite + wal/ + segments/)
-    #[arg(long, default_value = "neural-db")]
+    /// Diretório do banco (catalog.sqlite + wal/ + segments/; também aceita env NSDB_DB)
+    #[arg(long, env = "NSDB_DB", default_value = "neural-db")]
     db: PathBuf,
+    /// Formato de saída global: table | json | csv
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -65,17 +76,48 @@ enum Cmd {
         #[arg(long, default_value_t = 1000.0)] rate: f64,
         #[arg(long, default_value_t = 4)] flush_seconds: usize,
     },
+    /// Importação unificada com auto-detecção (.edf, .bdf, .csv, diretório Zarr v2)
+    Import {
+        path: PathBuf,
+        #[arg(long, default_value = "sess-imp-001")] session: String,
+        #[arg(long, default_value = "S001")] subject: String,
+        #[arg(long, default_value = "IMPORT")] protocol: String,
+        /// Taxa de amostragem (Hz), obrigatória para CSV/Zarr se diferente do padrão
+        #[arg(long)] rate: Option<f64>,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
+    },
+    /// Exporta uma sessão (ou recorte) para .csv ou .npy (NumPy 2D float32 µV)
+    Export {
+        #[arg(long)] session: String,
+        #[arg(long)] to: PathBuf,
+        /// Canais separados por vírgula (vazio = todos)
+        #[arg(long)] channels: Option<String>,
+        #[arg(long)] start_s: Option<f64>,
+        #[arg(long)] end_s: Option<f64>,
+    },
+    /// Remove WALs já persistidos e verificados em segmentos (recupera ~50% de disco)
+    Compact,
     /// Lista segmentos (com join de sujeito) e tamanhos
     Segments {
         #[arg(long)] session: Option<String>,
     },
-    /// SIGNAL_WINDOWS com pruning por zone map
+    /// SIGNAL_WINDOWS com pruning por zone map, CAR opcional e recorte canal/tempo
     QueryWindows {
         #[arg(long)] session: String,
         #[arg(long, default_value_t = 1.0)] duration_s: f64,
         #[arg(long, default_value_t = 1.0)] step_s: f64,
         #[arg(long, default_value_t = 0.01)] max_clipping: f64,
-        /// Imprime resultado completo em JSON
+        /// Aplica re-referenciamento CAR (Common Average Reference) antes do DSP
+        #[arg(long)] car: bool,
+        /// Canais/prefixos excluídos da média CAR, separados por vírgula (ex.: EOG1,EOG2)
+        #[arg(long, default_value = "EOG")] exclude: String,
+        /// Subconjunto de canais separados por vírgula
+        #[arg(long)] channels: Option<String>,
+        /// Recorte temporal inicial (s desde início da sessão)
+        #[arg(long)] start_s: Option<f64>,
+        /// Recorte temporal final (s desde início da sessão)
+        #[arg(long)] end_s: Option<f64>,
+        /// Imprime resultado completo em JSON (atalho para --format json)
         #[arg(long)] json: bool,
         /// Peers do cluster para fan-out da consulta (http://host:porta,...)
         #[arg(long, default_value = "")] peers: String,
@@ -208,6 +250,11 @@ enum Cmd {
         #[arg(long, default_value_t = 0)] window_index: usize,
         #[arg(long, default_value_t = 5)] k: usize,
     },
+    /// Placement por shard: move segmentos p/ o nó dono de cada shard ('local' ou URL por shard, separados por vírgula)
+    ReplicateSharded {
+        #[arg(long)] session: String,
+        #[arg(long)] shard_peers: String,
+    },
     /// Registra uma escala clínica longitudinal (WISCI, ASIA, Fugl-Meyer…)
     Assess {
         #[arg(long)] subject: String,
@@ -226,48 +273,124 @@ fn print_json<T: serde::Serialize>(v: &T) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-/// REPL estilo duckdb — subconjunto SQL do catálogo + SIGNAL_WINDOWS.
-/// SQL completo (planner) é Fase 4/DataFusion (ADR-0009).
+/// REPL estilo duckdb com histórico/edição (`rustyline` em TTY), SQL completo
+/// via DataFusion quando compilado com `--features datafusion`, e meta-comandos.
 fn run_shell(db: &PathBuf) -> Result<()> {
-    use std::io::Write;
-    println!("Neural-SGBD shell · banco: {} · digite .help ou .exit", db.display());
+    #[cfg(feature = "datafusion")]
+    let df_rt = Some(tokio::runtime::Runtime::new()?);
+    #[cfg(not(feature = "datafusion"))]
+    let df_rt: Option<()> = None;
+
+    println!(
+        "Neural-SGBD shell · banco: {} · {} · digite .help ou .exit",
+        db.display(),
+        if cfg!(feature = "datafusion") { "SQL DataFusion ativo" } else { "modo leve (catálogo + SIGNAL_WINDOWS)" }
+    );
+    let mut mode = OutputFormat::Table;
+    let interactive = std::io::stdin().is_terminal();
+    let mut rl = if interactive { rustyline::DefaultEditor::new().ok() } else { None };
     let stdin = std::io::stdin();
+
     loop {
-        print!("nsdb> ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if stdin.read_line(&mut line)? == 0 {
-            break;
-        }
+        let line = if let Some(ref mut editor) = rl {
+            match editor.readline("nsdb> ") {
+                Ok(l) => {
+                    let trimmed = l.trim();
+                    if !trimmed.is_empty() {
+                        let _ = editor.add_history_entry(trimmed);
+                    }
+                    l
+                }
+                Err(rustyline::error::ReadlineError::Interrupted) => continue,
+                Err(_) => break,
+            }
+        } else {
+            let mut l = String::new();
+            if stdin.read_line(&mut l)? == 0 {
+                break;
+            }
+            l
+        };
         let q = line.trim();
         if q.is_empty() { continue; }
+        if let Some(m) = q.strip_prefix(".mode ") {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "table" => { mode = OutputFormat::Table; println!("mode = table"); }
+                "json" => { mode = OutputFormat::Json; println!("mode = json"); }
+                "csv" => { mode = OutputFormat::Csv; println!("mode = csv"); }
+                other => eprintln!("modo desconhecido: {other} (use table|json|csv)"),
+            }
+            continue;
+        }
         match q {
             ".exit" | ".quit" => break,
             ".help" => {
                 println!("  .tables                 tabelas do catálogo e contagens");
+                println!("  .schema                 esquema SQL das tabelas");
+                println!("  .sessions               lista sessões gravadas");
                 println!("  .status                 status resumido (JSON)");
-                println!("  SELECT * FROM segments|sessions|subjects|assessments [WHERE col='valor']");
+                println!("  .compact                remove WALs já verificados em segmentos");
+                println!("  .mode table|json|csv    formato de saída");
+                println!("  SELECT ...              consulta SQL (DataFusion se habilitado, senão catálogo)");
                 println!("  SIGNAL_WINDOWS('sess', duration=1, step=1)   janelas c/ pruning");
                 println!("  .exit                   sair");
                 continue;
             }
             ".tables" => {
                 let st = service::status(db)?;
-                println!("subjects={} sessions={} segments={} (wal {} arquivos)",
-                    st.subjects, st.sessions, st.segments, st.wal_files);
+                println!("subjects={} sessions={} segments={} (wal {} arquivos, {:.2} MB; segs {:.2} MB)",
+                    st.subjects, st.sessions, st.segments, st.wal_files,
+                    st.wal_bytes as f64 / 1_048_576.0, st.segment_bytes as f64 / 1_048_576.0);
+                continue;
+            }
+            ".schema" => {
+                println!("subjects(subject_id, label, protocol)");
+                println!("sessions(session_id, subject_id, rig_id, protocol, sample_rate_hz)");
+                println!("assessments(subject_id, scale, score, assessed_at)");
+                println!("segments(session_id, subject_id, file_name, seq, n_channels, n_samples, bytes_raw, bytes_compressed)");
+                println!("units(unit_id, session_id, channel_name, area, sorting_quality)");
+                println!("stimulation_pulses(session_id, channel_name, device_ts_ns, amplitude_uA, freq_hz)");
+                println!("decoders(decoder_id, name, algorithm, trained_on_session, params_json)");
+                println!("signal(session_id, segment_file, channel_name, sample_idx, device_ts_ns, ingest_ts_ns, value_uv)");
+                println!("signal_windows(session_id, segment_file, window_index, start_sample, start_device_ts_ns, channels_used, mean_rms, max_clipping_ratio, bandpower_delta..gamma)");
+                continue;
+            }
+            ".sessions" => {
+                let sessions = Catalog::open(db)?.list_sessions()?;
+                if mode == OutputFormat::Json {
+                    print_json(&sessions);
+                } else {
+                    for s in sessions {
+                        println!("{} · {} · {} · {}Hz · {}", s.session_id, s.subject_id, s.protocol, s.sample_rate_hz, s.started_at);
+                    }
+                }
                 continue;
             }
             ".status" => { print_json(&service::status(db)?); continue; }
+            ".compact" => { print_json(&service::compact_wals(db)?); continue; }
             _ => {}
         }
-        if let Err(e) = shell_query(db, q) {
+        #[cfg(feature = "datafusion")]
+        {
+            if let Some(ref rt) = df_rt {
+                let upper = q.to_ascii_uppercase();
+                if upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN") || upper.starts_with("SHOW") {
+                    match rt.block_on(neuralsgbd_datafusion::run_sql(db, q)) {
+                        Ok(out) => { print!("{out}"); continue; }
+                        Err(e) => { eprintln!("erro SQL: {e:#}"); continue; }
+                    }
+                }
+            }
+        }
+        let _ = &df_rt;
+        if let Err(e) = shell_query(db, q, mode) {
             eprintln!("erro: {e:#}");
         }
     }
     Ok(())
 }
 
-fn shell_query(db: &PathBuf, q: &str) -> Result<()> {
+fn shell_query(db: &PathBuf, q: &str, mode: OutputFormat) -> Result<()> {
     let upper = q.to_ascii_uppercase();
     let catalog = Catalog::open(db)?;
     if upper.starts_with("SIGNAL_WINDOWS") {
@@ -278,10 +401,19 @@ fn shell_query(db: &PathBuf, q: &str) -> Result<()> {
                 .and_then(|s| s.parse().ok()).unwrap_or(1.0)
         };
         let r = service::query_windows(db, session, num_after("DURATION"), num_after("STEP"), 0.01)?;
-        println!("EXPLAIN: {} bloco(s) lido(s), {} podado(s)", r.explain.blocks_read, r.explain.blocks_pruned);
-        for w in &r.windows {
-            println!("seg#{} janela {} · amostra {} · {} canais · RMS {:.1}",
-                w.segment_seq, w.window_index, w.start_sample, w.channels_used, w.mean_rms);
+        if mode == OutputFormat::Json {
+            print_json(&r);
+        } else if mode == OutputFormat::Csv {
+            println!("segment_seq,window_index,start_sample,channels_used,mean_rms,max_clipping_ratio,alpha");
+            for w in &r.windows {
+                println!("{},{},{},{},{:.4},{:.6},{:.4}", w.segment_seq, w.window_index, w.start_sample, w.channels_used, w.mean_rms, w.max_clipping_ratio, w.bandpower_mean[2]);
+            }
+        } else {
+            println!("EXPLAIN: {} bloco(s) lido(s), {} podado(s)", r.explain.blocks_read, r.explain.blocks_pruned);
+            for w in &r.windows {
+                println!("seg#{} janela {} · amostra {} · {} canais · RMS {:.1}",
+                    w.segment_seq, w.window_index, w.start_sample, w.channels_used, w.mean_rms);
+            }
         }
         return Ok(());
     }
@@ -294,24 +426,40 @@ fn shell_query(db: &PathBuf, q: &str) -> Result<()> {
         };
         match table.as_str() {
             "segments" => {
-                for s in catalog.list_segments(where_val("SESSION_ID").as_deref())? {
-                    println!("#{} {} · {} · {}ch · {} amostras · {}kB→{}kB",
-                        s.seq, s.file_name, s.subject_id, s.n_channels, s.n_samples,
-                        s.bytes_raw / 1024, s.bytes_compressed / 1024);
+                let segs = catalog.list_segments(where_val("SESSION_ID").as_deref())?;
+                if mode == OutputFormat::Json { print_json(&segs); } else {
+                    for s in segs {
+                        println!("#{} {} · {} · {}ch · {} amostras · {}kB→{}kB",
+                            s.seq, s.file_name, s.subject_id, s.n_channels, s.n_samples,
+                            s.bytes_raw / 1024, s.bytes_compressed / 1024);
+                    }
                 }
             }
-            "subjects" => for s in catalog.list_subjects()? { println!("{} · {} · {}", s.subject_id, s.label, s.protocol); },
-            "sessions" => for s in catalog.list_sessions()? {
-                println!("{} · {} · {} · {}Hz", s.session_id, s.subject_id, s.protocol, s.sample_rate_hz);
-            },
-            "assessments" => for a in catalog.list_assessments(where_val("SUBJECT_ID").as_deref())? {
-                println!("{} · {} = {:?}", a.subject_id, a.scale, a.score);
-            },
-            _ => eprintln!("tabela não suportada no shell MVP: {table} (segments|sessions|subjects|assessments)"),
+            "subjects" => {
+                let subs = catalog.list_subjects()?;
+                if mode == OutputFormat::Json { print_json(&subs); } else {
+                    for s in subs { println!("{} · {} · {}", s.subject_id, s.label, s.protocol); }
+                }
+            }
+            "sessions" => {
+                let sess = catalog.list_sessions()?;
+                if mode == OutputFormat::Json { print_json(&sess); } else {
+                    for s in sess {
+                        println!("{} · {} · {} · {}Hz", s.session_id, s.subject_id, s.protocol, s.sample_rate_hz);
+                    }
+                }
+            }
+            "assessments" => {
+                let asms = catalog.list_assessments(where_val("SUBJECT_ID").as_deref())?;
+                if mode == OutputFormat::Json { print_json(&asms); } else {
+                    for a in asms { println!("{} · {} = {:?}", a.subject_id, a.scale, a.score); }
+                }
+            }
+            _ => eprintln!("tabela não suportada no shell leve: {table} (build com --features datafusion para SQL completo)"),
         }
         return Ok(());
     }
-    eprintln!("comando não suportado no shell MVP — tente .help");
+    eprintln!("comando não suportado no shell — tente .help");
     Ok(())
 }
 
@@ -323,6 +471,7 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let db = cli.db;
+    let format = cli.format;
     match cli.cmd {
         Cmd::Init => {
             let _ = Catalog::open(&db).context("inicializar catálogo")?;
@@ -368,37 +517,100 @@ fn main() -> Result<()> {
             let report = service::import_zarr(&db, &path, &session, &subject, &protocol, rate, flush_seconds)?;
             print_json(&report);
         }
+        Cmd::Import { path, session, subject, protocol, rate, flush_seconds } => {
+            let report = service::import_auto(&db, &path, &session, &subject, &protocol, rate, flush_seconds)?;
+            print_json(&report);
+        }
+        Cmd::Export { session, to, channels, start_s, end_s } => {
+            let ch_list: Option<Vec<String>> = channels.map(|s| {
+                s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+            });
+            let report = service::export_signal(&db, &session, &to, ch_list.as_deref(), start_s, end_s)?;
+            if format == OutputFormat::Json {
+                print_json(&report);
+            } else {
+                println!(
+                    "exportado {} ({}) → {} ({}ch × {} amostras, {} bytes)",
+                    report.session_id, report.format, report.path,
+                    report.channels, report.samples_per_channel, report.bytes_written
+                );
+            }
+        }
+        Cmd::Compact => {
+            let report = service::compact_wals(&db)?;
+            if format == OutputFormat::Json {
+                print_json(&report);
+            } else {
+                println!(
+                    "compact: {} WAL(s) removido(s) ({:.2} MB recuperados), {} mantido(s)",
+                    report.wals_removed,
+                    report.bytes_reclaimed as f64 / 1_048_576.0,
+                    report.wals_kept
+                );
+            }
+        }
         Cmd::Segments { session } => {
             let segs = service::segments_with_quality(&db, session.as_deref())?;
-            if segs.is_empty() {
-                println!("(nenhum segmento — rode ingest-synthetic)");
-            }
-            for s in &segs {
-                let ratio = if s.row.bytes_compressed > 0 { s.row.bytes_raw as f64 / s.row.bytes_compressed as f64 } else { 0.0 };
-                println!("#{} {} · {} · {}ch × {} amostras · {:.1}× compressão · {} KB→{} KB",
-                    s.row.seq, s.row.file_name, s.row.subject_id, s.row.n_channels, s.row.n_samples,
-                    ratio, s.row.bytes_raw / 1024, s.row.bytes_compressed / 1024);
-                let bad: Vec<&str> = s.blocks.iter()
-                    .filter(|b| b.stats.flatline || b.stats.clipping_ratio > 0.01)
-                    .map(|b| b.channel.as_str()).collect();
-                if !bad.is_empty() {
-                    println!("   ⚠ canais com problema de qualidade: {}", bad.join(", "));
+            if format == OutputFormat::Json {
+                print_json(&segs);
+            } else if format == OutputFormat::Csv {
+                println!("seq,file_name,session_id,subject_id,n_channels,n_samples,bytes_raw,bytes_compressed");
+                for s in &segs {
+                    println!("{},{},{},{},{},{},{},{}",
+                        s.row.seq, s.row.file_name, s.row.session_id, s.row.subject_id,
+                        s.row.n_channels, s.row.n_samples, s.row.bytes_raw, s.row.bytes_compressed);
                 }
+            } else {
+                if segs.is_empty() {
+                    println!("(nenhum segmento — rode ingest-synthetic)");
+                }
+                for s in &segs {
+                    let ratio = if s.row.bytes_compressed > 0 { s.row.bytes_raw as f64 / s.row.bytes_compressed as f64 } else { 0.0 };
+                    println!("#{} {} · {} · {}ch × {} amostras · {:.1}× compressão · {} KB→{} KB",
+                        s.row.seq, s.row.file_name, s.row.subject_id, s.row.n_channels, s.row.n_samples,
+                        ratio, s.row.bytes_raw / 1024, s.row.bytes_compressed / 1024);
+                    let bad: Vec<&str> = s.blocks.iter()
+                        .filter(|b| b.stats.flatline || b.stats.clipping_ratio > 0.01)
+                        .map(|b| b.channel.as_str()).collect();
+                    if !bad.is_empty() {
+                        println!("   ⚠ canais com problema de qualidade: {}", bad.join(", "));
+                    }
+                }
+                println!("total: {} segmento(s)", segs.len());
             }
-            println!("total: {} segmento(s)", segs.len());
         }
-        Cmd::QueryWindows { session, duration_s, step_s, max_clipping, json, peers } => {
+        Cmd::QueryWindows { session, duration_s, step_s, max_clipping, car, exclude, channels, start_s, end_s, json, peers } => {
             let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+            let opts = service::QueryWindowsOpts {
+                duration_s,
+                step_s,
+                max_clipping,
+                car,
+                exclude_car: exclude.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                channels: channels.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
+                start_s,
+                end_s,
+            };
             let r = if peer_list.is_empty() {
-                service::query_windows(&db, &session, duration_s, step_s, max_clipping)?
+                service::query_windows_with_opts(&db, &session, &opts)?
             } else {
                 web::cluster_query_windows(&db, &peer_list, &session, duration_s, step_s, max_clipping)?
             };
-            if json {
+            if json || format == OutputFormat::Json {
                 print_json(&r);
+            } else if format == OutputFormat::Csv {
+                println!("segment_seq,window_index,start_sample,channels_used,mean_rms,max_clipping_ratio,delta,theta,alpha,beta,gamma");
+                for w in &r.windows {
+                    println!("{},{},{},{},{:.4},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                        w.segment_seq, w.window_index, w.start_sample, w.channels_used,
+                        w.mean_rms, w.max_clipping_ratio,
+                        w.bandpower_mean[0], w.bandpower_mean[1], w.bandpower_mean[2],
+                        w.bandpower_mean[3], w.bandpower_mean[4]);
+                }
             } else {
-                println!("EXPLAIN: {} segmento(s) · {} blocos lidos · {} podados por zone map (clipping>{} ou flatline)",
-                    r.explain.segments, r.explain.blocks_read, r.explain.blocks_pruned, max_clipping);
+                println!("EXPLAIN: {} segmento(s) · {} blocos lidos · {} podados por zone map (clipping>{} ou flatline){}",
+                    r.explain.segments, r.explain.blocks_read, r.explain.blocks_pruned, max_clipping,
+                    if car { " · CAR ativo" } else { "" });
                 for w in &r.windows {
                     println!("seg#{} janela {:>3} · amostra {:>7} · {} canais · RMS {:.1} · clipping {:.3}% · alfa(8–13Hz) {:.1}",
                         w.segment_seq, w.window_index, w.start_sample, w.channels_used,
@@ -617,6 +829,21 @@ fn main() -> Result<()> {
             for h in hits {
                 println!("seg#{} janela {} · amostra {} · distância {:.4} · {}",
                     h.segment_seq, h.window_index, h.start_sample, h.distance, h.segment_file);
+            }
+        }
+        Cmd::ReplicateSharded { session, shard_peers } => {
+            let targets: Vec<Option<String>> = shard_peers.split(',')
+                .map(|t| { let t = t.trim(); if t.is_empty() || t == "local" { None } else { Some(t.to_string()) } })
+                .collect();
+            let catalog = Catalog::open(&db)?;
+            let subject = catalog.list_segments(Some(&session))?.first().map(|s| s.subject_id.clone())
+                .context("sessão sem segmentos")?;
+            let protocol = catalog.list_sessions()?.iter().find(|s| s.session_id == session)
+                .map(|s| s.protocol.clone()).unwrap_or_else(|| "CLUSTER_REPLICA".into());
+            let (moved, kept, failed) = web::replicate_sharded(&db, &session, &subject, &protocol, &targets)?;
+            println!("placement: {moved} segmento(s) movido(s), {kept} mantido(s) localmente, {failed} falha(s)");
+            if failed > 0 {
+                anyhow::bail!("placement com {failed} falha(s) (cópias locais preservadas)");
             }
         }
         Cmd::Assess { subject, scale, score } => {

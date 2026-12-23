@@ -15,10 +15,13 @@
   .card b{display:block;font-size:22px} .card span{color:var(--mut);font-size:12px}
   .row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
   label{color:var(--mut);font-size:12px;display:block}
-  select,input,button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
+  label.inline{display:flex;align-items:center;gap:6px;padding:7px 4px;cursor:pointer;color:var(--txt)}
+  select,input,button,textarea{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
+  textarea{width:100%;font-family:ui-monospace,monospace;font-size:12.5px}
   button{background:#1f6feb;border-color:#1f6feb;cursor:pointer;font-weight:600} button:hover{background:#388bfd}
   button.sec{background:var(--panel2);border-color:var(--line)}
-  canvas{width:100%;height:280px;background:#0a0e14;border-radius:8px;border:1px solid var(--line)}
+  canvas{width:100%;height:300px;background:#0a0e14;border-radius:8px;border:1px solid var(--line);cursor:grab}
+  canvas.scope{height:90px;cursor:default}
   table{width:100%;border-collapse:collapse;font-size:12.5px} th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
   th{color:var(--mut);font-weight:600} tr.win{cursor:pointer} tr.win:hover{background:var(--panel2)} tr.sel{background:#1c2f4a}
   .badge{padding:1px 7px;border-radius:20px;font-size:11px;border:1px solid var(--line)}
@@ -27,6 +30,7 @@
   .barwrap{display:flex;align-items:center;gap:8px;margin:5px 0} .barwrap label{width:74px}
   .bar{height:14px;background:linear-gradient(90deg,#1f6feb,#58a6ff);border-radius:3px;min-width:2px}
   .mono{font-family:ui-monospace,monospace;font-size:12px;color:var(--mut)} .err{color:var(--bad);white-space:pre-wrap}
+  pre.sqlout{background:#0a0e14;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:240px;font-size:12px;margin:8px 0 0}
   h2{font-size:15px;margin:2px 0 10px}
 </style>
 </head>
@@ -35,6 +39,7 @@
   <div><h1>🧠 Neural-SGBD</h1><div class="sub">SGBD nativo para neurodados/BCI · console visual</div></div>
   <div class="row" style="margin-left:auto">
     <button id="btnDemo">▶ Gerar dados sintéticos</button>
+    <button id="btnCompact" class="sec">🗜 Compactar WAL</button>
     <button id="btnRefresh" class="sec">↻ Atualizar</button>
   </div>
 </header>
@@ -43,20 +48,24 @@
   <div id="err" class="err"></div>
 
   <section class="panel">
-    <h2>Sinal — waveform do segmento (zone maps → descompressão)</h2>
+    <h2>Sinal — waveform multi-canal (scroll = zoom · arrastar = pan · marcadores = anotações/pulsos)</h2>
     <div class="row">
       <div><label>Sessão</label><select id="selSession"></select></div>
       <div><label>Segmento</label><select id="selSegment"></select></div>
       <div><label>Canal</label><select id="selChannel"></select></div>
+      <div><label>Modo</label><select id="selMode"><option value="single">1 canal</option><option value="top4">Top 4 canais</option><option value="top8">Top 8 canais</option></select></div>
+      <label class="inline"><input id="chkCar" type="checkbox"> CAR (excl. EOG)</label>
       <div><label>Clipping máx (pruning)</label><input id="inClip" type="number" step="0.01" min="0" max="1" value="1"></div>
       <button id="btnSignal">Carregar sinal</button>
+      <button id="btnResetZoom" class="sec">Reset zoom</button>
     </div>
     <p class="mono" id="signalMeta">nenhum sinal carregado</p>
-    <canvas id="wave" width="1200" height="280"></canvas>
+    <canvas id="wave" width="1200" height="300"></canvas>
     <div class="row" style="margin-top:8px">
-      <button id="btnLive" class="sec">▶ Live tail (SSE)</button>
-      <span class="mono" id="liveLog">closed-loop: frames recentes do WAL aparecem aqui ao vivo</span>
+      <button id="btnLive" class="sec">▶ Live osciloscópio (SSE)</button>
+      <span class="mono" id="liveLog">closed-loop: frames incrementais do WAL aparecem aqui ao vivo</span>
     </div>
+    <canvas id="scope" class="scope" width="1200" height="90" style="margin-top:6px;display:none"></canvas>
   </section>
 
   <div class="grid2">
@@ -86,6 +95,7 @@
     <div class="row">
       <div><label>Duração (s)</label><input id="inDur" type="number" step="0.5" min="0.1" value="1"></div>
       <div><label>Passo (s)</label><input id="inStep" type="number" step="0.5" min="0.1" value="1"></div>
+      <label class="inline"><input id="chkWinCar" type="checkbox"> CAR</label>
       <button id="btnWindows">Executar consulta</button>
       <span class="mono" id="explain"></span>
     </div>
@@ -94,6 +104,16 @@
       <tbody id="tblWindows"></tbody></table>
     </div>
   </section>
+
+  <section class="panel">
+    <h2>Console SQL (DataFusion)</h2>
+    <textarea id="sqlInput" rows="2">SELECT session_id, COUNT(*) AS janelas, AVG(bandpower_alpha) AS alfa_medio FROM signal_windows GROUP BY session_id</textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="btnSql">▶ Executar SQL</button>
+      <span class="mono" id="sqlMeta">requer build --features datafusion</span>
+    </div>
+    <pre id="sqlOut" class="sqlout" style="display:none"></pre>
+  </section>
   <p class="mono">UI embutida (ADR-0006) sobre a mesma API da CLI <span class="mono">nsdb</span> · dados reais de <span id="dbpath">—</span></p>
 </main>
 <script>
@@ -101,7 +121,10 @@ const $=id=>document.getElementById(id);
 const fmt=(n,d=3)=>Number(n).toLocaleString('pt-BR',{maximumFractionDigits:d});
 const api=async(u,o)=>{const r=await fetch(u,o);if(!r.ok)throw new Error((await r.text())||r.status);return r.json()};
 function err(e){$('err').textContent=e.message||e}
-let segs=[],curWindows=[];
+const COLORS=['#58a6ff','#3fb950','#d2a8ff','#ffa657','#f778ba','#79c0ff','#56d364','#e3b341'];
+let segs=[],curWindows=[],curMarkers={annotations:[],pulses:[]};
+let waveState={series:[],names:[],startNs:0,durNs:1,zoom:1,pan:0};
+let dragging=false,dragX=0,dragPan=0;
 
 async function loadStatus(){
   const s=await api('/api/status');
@@ -118,10 +141,13 @@ async function loadSessions(){
 }
 async function loadSegments(){
   const sess=$('selSession').value; if(!sess){$('selSegment').innerHTML='';return}
-  const d=await api('/api/segments?session='+encodeURIComponent(sess));
-  segs=d;
+  const [d,mk]=await Promise.all([
+    api('/api/segments?session='+encodeURIComponent(sess)),
+    api('/api/annotations?session='+encodeURIComponent(sess)).catch(()=>({annotations:[],pulses:[]}))
+  ]);
+  segs=d; curMarkers=mk;
   $('selSegment').innerHTML=d.map(s=>`<option value="${s.seq}">#${s.seq} ${s.file_name}</option>`).join('');
-  renderQuality(); await loadSignal(); await loadWindows(false);
+  renderQuality(); await loadSignal(); await loadWindows();
 }
 function curSeg(){return segs.find(s=>String(s.seq)===$('selSegment').value)}
 function renderQuality(){
@@ -133,36 +159,80 @@ function renderQuality(){
     const ln=Math.max(b.line_noise_50_hz,b.line_noise_60_hz);
     return `<tr><td>${b.channel}</td><td>${fmt(b.rms,1)}</td><td>${b.peak_to_peak}</td><td class="${clipCls}">${fmt(b.clipping_ratio*100,2)}%</td><td class="${ln>0.05?'warn':''}">${fmt(ln*100,1)}%</td><td>${st}</td></tr>`}).join('');
 }
-function drawWave(samples){
+function drawWave(){
   const c=$('wave'),x=c.getContext('2d'),W=c.width,H=c.height;
   x.clearRect(0,0,W,H); x.strokeStyle='#232a35'; x.lineWidth=1;
   for(let i=1;i<8;i++){x.beginPath();x.moveTo(W*i/8,0);x.lineTo(W*i/8,H);x.stroke()}
-  for(let i=1;i<4;i++){x.beginPath();x.moveTo(0,H*i/4);x.lineTo(W,H*i/4);x.stroke()}
-  x.strokeStyle='#2d333b';x.beginPath();x.moveTo(0,H/2);x.lineTo(W,H/2);x.stroke();
-  if(!samples.length){x.fillStyle='#8b949e';x.font='14px system-ui';x.fillText('sem dados — gere dados sintéticos',16,24);return}
-  const mx=Math.max(...samples.map(Math.abs),1)*1.1;
-  x.strokeStyle='#58a6ff';x.lineWidth=1.4;x.beginPath();
-  samples.forEach((v,i)=>{const px=i/(samples.length-1)*W,py=H/2-(v/mx)*(H/2-8);i?x.lineTo(px,py):x.moveTo(px,py)});
-  x.stroke();
+  const {series,names,startNs,durNs,zoom,pan}=waveState;
+  if(!series.length||!series[0].length){x.fillStyle='#8b949e';x.font='14px system-ui';x.fillText('sem dados — gere dados sintéticos',16,24);return}
+  const n=series[0].length;
+  const viewFrac=1/zoom;
+  const f0=Math.max(0,Math.min(1-viewFrac,pan)), f1=f0+viewFrac;
+  const i0=Math.floor(f0*(n-1)), i1=Math.max(i0+2,Math.ceil(f1*(n-1)));
+  // Marcadores verticais de anotações (amarelo) e pulsos de estimulação (rosa)
+  const drawMarks=(items,color,lblFn)=>{
+    x.strokeStyle=color; x.fillStyle=color; x.font='11px ui-monospace,monospace';
+    for(const it of items){
+      const frac=(it.device_ts_ns-startNs)/durNs;
+      if(frac>=f0&&frac<=f1){
+        const px=((frac-f0)/viewFrac)*W;
+        x.beginPath();x.setLineDash([4,3]);x.moveTo(px,0);x.lineTo(px,H);x.stroke();x.setLineDash([]);
+        x.fillText(lblFn(it),px+3,13);
+      }
+    }
+  };
+  drawMarks(curMarkers.annotations||[],'#d29922',a=>a.kind);
+  drawMarks(curMarkers.pulses||[],'#f778ba',p=>'⚡'+p.channel_name);
+
+  const laneH=H/series.length;
+  series.forEach((arr,si)=>{
+    const mid=laneH*(si+0.5);
+    x.strokeStyle='#1f2630'; x.beginPath(); x.moveTo(0,mid); x.lineTo(W,mid); x.stroke();
+    let mx=1; for(let i=i0;i<=i1&&i<arr.length;i++){const a=Math.abs(arr[i]);if(a>mx)mx=a}
+    mx*=1.15;
+    x.strokeStyle=COLORS[si%COLORS.length]; x.lineWidth=1.3; x.beginPath();
+    const span=Math.max(1,i1-i0);
+    for(let i=i0;i<=i1&&i<arr.length;i++){
+      const px=((i-i0)/span)*W, py=mid-(arr[i]/mx)*(laneH*0.44);
+      i===i0?x.moveTo(px,py):x.lineTo(px,py);
+    }
+    x.stroke();
+    x.fillStyle=COLORS[si%COLORS.length]; x.font='11px ui-monospace,monospace';
+    x.fillText(names[si]||('CH'+si),8,laneH*si+14);
+  });
 }
 async function loadSignal(){
   const sess=$('selSession').value; if(!sess)return;
-  const seq=$('selSegment').value, ch=$('selChannel').value||0;
-  const d=await api(`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channel=${ch}&max_points=1600`);
-  drawWave(d.samples);
-  $('signalMeta').textContent=`${d.file_name} · canal ${d.channel_names[d.channel_index]} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride}) · RMS ${fmt(d.stats.rms,1)} · clipping ${fmt(d.stats.clipping_ratio*100,2)}% · drift relógio ${''}`;
+  const seq=$('selSegment').value, ch=+($('selChannel').value||0), mode=$('selMode').value, car=$('chkCar').checked?1:0;
+  const s=curSeg();
+  const totalCh=s?s.blocks.length:1;
+  let url;
+  if(mode==='single'&&!car){
+    url=`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channel=${ch}&max_points=1600`;
+    const d=await api(url);
+    waveState={series:[d.samples],names:[d.channel_names[d.channel_index]],startNs:d.start_device_ts_ns,durNs:Math.max(1,(d.original_samples/d.sample_rate_hz)*1e9),zoom:1,pan:0};
+    $('signalMeta').textContent=`${d.file_name} · canal ${d.channel_names[d.channel_index]} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride}) · RMS ${fmt(d.stats.rms,1)} · clipping ${fmt(d.stats.clipping_ratio*100,2)}%`;
+  }else{
+    const count=mode==='top8'?Math.min(8,totalCh):(mode==='top4'?Math.min(4,totalCh):1);
+    const idxs=mode==='single'?[ch]:Array.from({length:count},(_,i)=>i);
+    url=`/api/signal?session=${encodeURIComponent(sess)}&seq=${seq}&channels=${idxs.join(',')}&car=${car}&max_points=1600`;
+    const d=await api(url);
+    waveState={series:d.series,names:d.selected_channels,startNs:d.start_device_ts_ns,durNs:Math.max(1,(d.original_samples/d.sample_rate_hz)*1e9),zoom:1,pan:0};
+    $('signalMeta').textContent=`${d.file_name} · ${d.selected_channels.join(', ')} · ${d.original_samples} amostras @ ${d.sample_rate_hz}Hz (stride ${d.stride})${d.car_applied?' · CAR ativo':''}`;
+  }
+  drawWave();
 }
 function renderBands(bp){
   const names=['delta 1–4','theta 4–8','alfa/mu 8–13','beta 13–30','gama 30–80'];
   const mx=Math.max(...bp,1e-9);
   $('bands').innerHTML=names.map((n,i)=>`<div class="barwrap"><label>${n}</label><div class="bar" style="width:${(bp[i]/mx*55).toFixed(1)}%"></div><span class="mono">${fmt(bp[i],1)}</span></div>`).join('');
 }
-async function loadWindows(render=true){
+async function loadWindows(){
   const sess=$('selSession').value; if(!sess){return}
-  const dur=$('inDur').value,step=$('inStep').value,clip=$('inClip').value;
-  const d=await api(`/api/windows?session=${encodeURIComponent(sess)}&duration_s=${dur}&step_s=${step}&max_clipping=${clip}`);
+  const dur=$('inDur').value,step=$('inStep').value,clip=$('inClip').value,car=$('chkWinCar').checked?1:0;
+  const d=await api(`/api/windows?session=${encodeURIComponent(sess)}&duration_s=${dur}&step_s=${step}&max_clipping=${clip}&car=${car}`);
   curWindows=d.windows;
-  $('explain').textContent=`EXPLAIN: ${d.explain.segments} segmentos · ${d.explain.blocks_read} blocos lidos · ${d.explain.blocks_pruned} podados por zone map`;
+  $('explain').textContent=`EXPLAIN: ${d.explain.segments} segmentos · ${d.explain.blocks_read} blocos lidos · ${d.explain.blocks_pruned} podados por zone map${car?' · CAR':''}`;
   $('tblWindows').innerHTML=d.windows.map((w,i)=>`<tr class="win" data-i="${i}"><td>${w.segment_seq}</td><td>${w.window_index}</td><td>${w.start_sample}</td><td>${w.channels_used}</td><td>${fmt(w.mean_rms,1)}</td><td>${fmt(w.max_clipping_ratio*100,3)}%</td><td>${fmt(w.bandpower_mean[2],1)}</td></tr>`).join('')||'<tr><td colspan="7">nenhuma janela (critérios de qualidade muito estritos?)</td></tr>';
   document.querySelectorAll('tr.win').forEach(tr=>tr.onclick=()=>{
     document.querySelectorAll('tr.win').forEach(t=>t.classList.remove('sel'));tr.classList.add('sel');
@@ -172,27 +242,79 @@ async function loadWindows(render=true){
 }
 async function refresh(){try{$('err').textContent='';await loadStatus();await loadSessions()}catch(e){err(e)}}
 
+// Zoom (wheel) e pan (drag) no canvas principal
+$('wave').addEventListener('wheel',e=>{
+  e.preventDefault();
+  const factor=e.deltaY<0?1.35:1/1.35;
+  const newZoom=Math.max(1,Math.min(64,waveState.zoom*factor));
+  const rect=$('wave').getBoundingClientRect();
+  const mouseFrac=(e.clientX-rect.left)/rect.width;
+  const anchor=waveState.pan+mouseFrac/waveState.zoom;
+  waveState.zoom=newZoom;
+  waveState.pan=Math.max(0,Math.min(1-1/newZoom,anchor-mouseFrac/newZoom));
+  drawWave();
+},{passive:false});
+$('wave').addEventListener('mousedown',e=>{dragging=true;dragX=e.clientX;dragPan=waveState.pan;$('wave').style.cursor='grabbing'});
+window.addEventListener('mouseup',()=>{dragging=false;$('wave').style.cursor='grab'});
+window.addEventListener('mousemove',e=>{
+  if(!dragging)return;
+  const rect=$('wave').getBoundingClientRect();
+  const dx=(e.clientX-dragX)/rect.width/waveState.zoom;
+  waveState.pan=Math.max(0,Math.min(1-1/waveState.zoom,dragPan-dx));
+  drawWave();
+});
+$('btnResetZoom').onclick=()=>{waveState.zoom=1;waveState.pan=0;drawWave()};
+
+// Osciloscópio live (SSE incremental)
+let liveEs=null,scopePts=[];
+function drawScope(){
+  const c=$('scope'),x=c.getContext('2d'),W=c.width,H=c.height;
+  x.clearRect(0,0,W,H);
+  if(scopePts.length<2)return;
+  const mx=Math.max(...scopePts,1)*1.15;
+  x.strokeStyle='#3fb950'; x.lineWidth=1.8; x.beginPath();
+  scopePts.forEach((v,i)=>{const px=i/(scopePts.length-1)*W,py=H-8-(v/mx)*(H-16);i?x.lineTo(px,py):x.moveTo(px,py)});
+  x.stroke();
+}
+$('btnLive').onclick=()=>{
+  if(liveEs){liveEs.close();liveEs=null;$('btnLive').textContent='▶ Live osciloscópio (SSE)';$('liveLog').textContent='stream encerrado';return}
+  const sess=$('selSession').value; if(!sess)return;
+  scopePts=[]; $('scope').style.display='block';
+  liveEs=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
+  $('btnLive').textContent='⏹ Parar live osciloscópio';
+  liveEs.onmessage=e=>{try{
+    const f=JSON.parse(e.data);
+    scopePts.push(f.mean_rms); if(scopePts.length>120)scopePts.shift();
+    drawScope();
+    $('liveLog').textContent=`seq ${f.seq} · RMS ${fmt(f.mean_rms,1)} · ${f.n_channels}ch×${f.n_samples}`;
+  }catch(_){}};
+  liveEs.onerror=()=>{$('liveLog').textContent='stream desconectado (servidor/gravação encerrados?)'};
+};
+
 $('btnDemo').onclick=async()=>{try{$('err').textContent='';$('btnDemo').textContent='⏳ gerando…';
   const suf=Date.now().toString().slice(-6);
   await api('/api/ingest-synthetic',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({session_id:'sess-ui-'+suf,subject_id:'S01',channels:64,sample_rate_hz:1000,seconds:10})});
   $('btnDemo').textContent='▶ Gerar dados sintéticos';await refresh();
   }catch(e){$('btnDemo').textContent='▶ Gerar dados sintéticos';err(e)}};
-let liveEs=null;
-$('btnLive').onclick=()=>{
-  if(liveEs){liveEs.close();liveEs=null;$('btnLive').textContent='▶ Live tail (SSE)';$('liveLog').textContent='stream encerrado';return}
-  const sess=$('selSession').value; if(!sess)return;
-  liveEs=new EventSource('/api/stream/tail?session='+encodeURIComponent(sess));
-  $('btnLive').textContent='⏹ Parar live tail';
-  liveEs.onmessage=e=>{try{const f=JSON.parse(e.data);$('liveLog').textContent=`seq ${f.seq} · RMS ${fmt(f.mean_rms,0)} · ${f.n_channels}ch×${f.n_samples}`;}catch(_){}};
-  liveEs.onerror=()=>{$('liveLog').textContent='stream desconectado (servidor/gravação encerrados?)'};
-};
+$('btnCompact').onclick=async()=>{try{$('err').textContent='';
+  const r=await api('/api/compact',{method:'POST'});
+  $('liveLog').textContent=`compact: ${r.wals_removed} WAL(s) removidos (${fmt(r.bytes_reclaimed/1048576,2)} MB recuperados)`;
+  await loadStatus();}catch(e){err(e)}};
+$('btnSql').onclick=async()=>{try{$('err').textContent='';
+  const d=await api('/api/sql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:$('sqlInput').value})});
+  $('sqlMeta').textContent='motor: '+d.engine;
+  $('sqlOut').style.display='block'; $('sqlOut').textContent=d.result;
+  }catch(e){err(e)}};
 $('btnRefresh').onclick=refresh;
 $('btnSignal').onclick=()=>loadSignal().catch(err);
 $('btnWindows').onclick=()=>loadWindows().catch(err);
 $('selSession').onchange=loadSegments;
 $('selSegment').onchange=()=>{renderQuality();loadSignal().catch(err)};
 $('selChannel').onchange=()=>loadSignal().catch(err);
+$('selMode').onchange=()=>loadSignal().catch(err);
+$('chkCar').onchange=()=>loadSignal().catch(err);
+$('chkWinCar').onchange=()=>loadWindows().catch(err);
 $('btnAssess').onclick=async()=>{try{
   await api('/api/assessments',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({subject_id:$('asSubj').value,scale:$('asScale').value,score:parseFloat($('asScore').value)})});
