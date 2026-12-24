@@ -9,6 +9,7 @@
 //! # anyhow::Result::<()>::Ok(())
 //! ```
 
+pub mod cluster;
 pub mod service;
 
 use anyhow::Result;

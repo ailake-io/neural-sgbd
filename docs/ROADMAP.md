@@ -45,10 +45,10 @@
 - [x] **Backup incremental, restore & retenção:** `nsdb backup --incremental`, `nsdb restore` (arquivo `.nsdb` ou diretório), `nsdb retention --keep-sessions/--keep-days [--dry-run]`
 - [x] **Distribuição multiplataforma:** instaladores 1-linha (`install.sh`/`install.ps1`), Homebrew/Scoop, Linux estático `musl`, macOS ARM64 + Intel x86_64, Windows x86_64, Python wheels universal2
 
-## Fase 7 — Escala / Cluster-2 HA (v0.7.0, desenho em `docs/SCALE_DESIGN.md`)
+## Fase 7 — Escala / Cluster-2 HA (v0.7.0, desenho em `docs/SCALE_DESIGN.md`) ✅
 - [x] Sharding intra-sessão local + replicação binária paralela + `replicate-sharded`
-- [ ] Placement distribuído na ingestão (gravar direto no nó dono do shard)
-- [ ] Raft do catálogo (`openraft`) + descoberta/gossip + failover de escrita + replicação de WAL
+- [x] Placement distribuído direto na ingestão (`--shard-targets local,http://...` + `--raft-nodes`)
+- [x] Consenso Raft do catálogo (`src/cluster.rs`: `RequestVote`, `AppendEntries`, quorum `N/2+1` split-brain safe, snapshots `VACUUM INTO`) + gossip/saúde de peers + failover automático de escrita (`propose_with_failover`) + replicação incremental de WAL (`POST /api/internal/replicate-wal-chunk`, CRC32 + offset exato)
 
 ## Fase 8 — GA & Endurecimento (v1.0.0)
 - [ ] Fuzz/soak tests contínuos (parsers EDF/BDF/WAL/`.nsg`/`.nse`/`.nss`/`.nsdb` sob corrupção)
