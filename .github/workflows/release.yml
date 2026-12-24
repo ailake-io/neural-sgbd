@@ -3,6 +3,8 @@ name: release-builds
 # Builds nativos/cross por SO (libzstd e SQLite são 100% embutidos via cc).
 # - manual: aba Actions → "release-builds" → Run workflow (artefatos)
 # - por tag v*: artefatos anexados à GitHub Release da tag
+# Nota: macOS consolida x86_64 + arm64 em 1 único runner `macos-15-intel` para
+# reduzir pela metade a disputa de fila de runners macOS no GitHub Actions.
 
 on:
   workflow_dispatch:
@@ -25,33 +27,16 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: nsdb-linux-x86_64
             musl: false
-            cross: false
           - os: ubuntu-22.04
             label: linux-x86_64-static
             target: x86_64-unknown-linux-musl
             artifact: nsdb-linux-x86_64-static
             musl: true
-            cross: false
-          # macos-15-intel evita a fila/exaustão do pool macos-arm64 do GitHub Actions
-          # e compila nativamente x86_64 + cross-compila aarch64 (Apple Silicon) via Xcode SDK.
-          - os: macos-15-intel
-            label: macos-arm64
-            target: aarch64-apple-darwin
-            artifact: nsdb-macos-arm64
-            musl: false
-            cross: true
-          - os: macos-15-intel
-            label: macos-x86_64
-            target: x86_64-apple-darwin
-            artifact: nsdb-macos-x86_64
-            musl: false
-            cross: false
           - os: windows-latest
             label: windows-x86_64
             target: x86_64-pc-windows-msvc
             artifact: nsdb-windows-x86_64.exe
             musl: false
-            cross: false
     steps:
       - uses: actions/checkout@v4
 
@@ -69,8 +54,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Smoke test (nativo)
-        if: ${{ !matrix.cross }}
+      - name: Smoke test
         shell: bash
         run: |
           BIN="target/${{ matrix.target }}/release/nsdb"
@@ -78,14 +62,6 @@ jobs:
           "$BIN" --version
           "$BIN" --db /tmp/smoke-nsdb ingest-synthetic --channels 8 --rate 250 --seconds 2 --session smoke > /dev/null
           "$BIN" --db /tmp/smoke-nsdb verify
-
-      - name: Verificar binário cross-compilado (Mach-O arm64)
-        if: ${{ matrix.cross }}
-        shell: bash
-        run: |
-          BIN="target/${{ matrix.target }}/release/nsdb"
-          file "$BIN"
-          file "$BIN" | grep -qi "arm64"
 
       - name: Renomear artefato
         shell: bash
@@ -110,6 +86,59 @@ jobs:
           files: |
             ${{ matrix.artifact }}
             ${{ matrix.artifact }}.sha256
+
+  build-macos:
+    name: macos (arm64 + x86_64)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain Rust (x86_64 + aarch64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Build macOS x86_64 + arm64
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Smoke test (x86_64 nativo) + validação Mach-O arm64
+        run: |
+          BIN_X64="target/x86_64-apple-darwin/release/nsdb"
+          BIN_ARM="target/aarch64-apple-darwin/release/nsdb"
+          "$BIN_X64" --version
+          "$BIN_X64" --db /tmp/smoke-nsdb ingest-synthetic --channels 8 --rate 250 --seconds 2 --session smoke > /dev/null
+          "$BIN_X64" --db /tmp/smoke-nsdb verify
+          file "$BIN_ARM"
+          file "$BIN_ARM" | grep -qi "arm64"
+
+      - name: Empacotar artefatos + SHA-256
+        run: |
+          cp target/x86_64-apple-darwin/release/nsdb nsdb-macos-x86_64
+          cp target/aarch64-apple-darwin/release/nsdb nsdb-macos-arm64
+          shasum -a 256 nsdb-macos-x86_64 > nsdb-macos-x86_64.sha256
+          shasum -a 256 nsdb-macos-arm64 > nsdb-macos-arm64.sha256
+          ls -lh nsdb-macos-*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-binaries
+          path: |
+            nsdb-macos-arm64
+            nsdb-macos-arm64.sha256
+            nsdb-macos-x86_64
+            nsdb-macos-x86_64.sha256
+
+      - name: Anexar à Release (somente em tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            nsdb-macos-arm64
+            nsdb-macos-arm64.sha256
+            nsdb-macos-x86_64
+            nsdb-macos-x86_64.sha256
 
   python-wheels:
     name: python-wheels (${{ matrix.label }})

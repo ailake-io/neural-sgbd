@@ -11,11 +11,11 @@
 - [x] DSP: `re_reference_car`, `realfft` f32 SIMD (`bandpower`), `signal_windows`, blanking de artefato, critério de Shannon `k ≤ 1.85`
 - [x] **UI visual web embutida** (`nsdb serve`, ADR-0006): waveform multi-canal (zoom/pan/CAR/marcadores), osciloscópio live (WebSocket RFC 6455 / SSE), qualidade, bandpower, SQL, abas **Blindsight** (mapa retinotópico de fosfenos + calculadora Shannon), **Neuralink N1** (saúde de eletrodos/threads + telemetria + `.nse`/`.nss`) e **Segurança & Operação** (RBAC + auditoria + `.nsdb`)
 
-## Fase 2 — Compressão/índices experimentais (v0.6.0)
-- [ ] LPC vs Delta vs Delta-of-Delta: benchmark de razão×CPU em EEG real (EDF público)
-- [~] Zstd nível adaptativo por tamanho de bloco (feito); LZ4 frame p/ blocos quentes pendente
-- [x] Bitmap `missing_channels` no header; zone maps agregados por sessão pendentes
-- [ ] `EXPLAIN ANALYZE` textual completo em SQL (base já sai em `query-windows` e UI)
+## Fase 2 — Compressão adaptativa & índices (v0.6.0) ✅
+- [x] Codecs lossless por bloco (`delta-zstd`, `dod-zstd`, `lpc2-zstd` Levinson-Durbin Q12, `delta-lz4` via `lz4_flex` e `auto`) + `nsdb bench-codecs`
+- [x] Zstd nível adaptativo por tamanho de bloco + LZ4 pure-Rust para hot-path
+- [x] Bitmap `missing_channels` no header + **zone maps agregados por sessão** (`nsdb zone-map`, 0 blocos descomprimidos)
+- [x] **`EXPLAIN ANALYZE`** textual completo (`nsdb explain`: plano, pruning %, bytes economizados, codecs, latência)
 
 ## Fase 3 — Multi-modal, Conectores & Neuralink (v0.3–v0.4) ✅
 - [x] `ALIGN_NEAREST` multi-taxa/multi-stream via timeline de ingestão (`nsdb align`)
@@ -24,7 +24,7 @@
 - [x] `SPLIT BY subject_id RATIO SEED` determinístico (`nsdb split`)
 - [x] Anotações & mapa de fosfenos: consulta temporal `AS OF` + triggers append-only
 - [x] **Suporte 100% Neuralink N1 Telepathy & Blindsight** ([NEURALINK_PROTOCOL.md](NEURALINK_PROTOCOL.md)): segmentos binários `.nse` (spikes/snippets) e `.nss` (estimulação com zone map de segurança Shannon), `electrode_health`, `device_telemetry`, `phosphene_map`, `psychophysics_trials`, `streams` multi-taxa
-- [ ] Import/export **BIDS (EEG/iEEG)** e **NWB** (planejado para v0.6.0)
+- [x] Import/export **BIDS v1.9 (EEG-BIDS / iEEG-BIDS)** (`nsdb export-bids` / `import-bids` + `write_edf`) e **NWB 2.7** (`nsdb export-nwb` + Python `db.to_nwb()`)
 
 ## Fase 4 — SQL, Tempo Real & SDK Python (v0.2–v0.3) ✅
 - [x] Apache DataFusion (`--features datafusion`): todas as tabelas do catálogo (incluindo Neuralink), `signal`, `signal_windows`, UDAFs `bandpower` e `car_mean`, filter pushdown + streaming
@@ -36,7 +36,7 @@
 - [x] SIMD AVX2 (`delta_encode`, `delta_decode`, `sums`) + **ARM NEON** (`delta_encode_neon`, `sums_neon`) + `realfft` SIMD (~20× na FFT)
 - [x] `io_uring` (Linux) no WAL (`--features io-uring`, fallback std automático)
 - [x] HNSW cross-window e **cross-subject persistido** (`nsdb similar-all`)
-- [~] Benchmarks executados vs EDF cru, DuckDB, PostgreSQL 18 e TimescaleDB (`docs/BENCHMARKS.md`); vs Zarr/NWB pendente (v0.6.0)
+- [x] Benchmarks executados vs EDF cru, DuckDB, PostgreSQL 18, TimescaleDB e **Zarr v2** (`scripts/bench_compare_zarr.py`, `docs/BENCHMARKS.md`)
 
 ## Fase 6 — Produção, Segurança & Operação (v0.5.0) ✅
 - [x] **Segurança clínica/RBAC:** `api_keys` (hash SHA-256 + `read`/`ingest`/`admin`), enforcement em `nsdb serve` (`--require-auth`, `--api-key`, `Authorization: Bearer`, `X-API-Key`, `?token=`), trilha de auditoria `audit_log` append-only com triggers anti-UPDATE/DELETE

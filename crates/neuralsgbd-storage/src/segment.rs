@@ -189,6 +189,260 @@ fn le_bytes_to_i16s(b: &[u8]) -> Vec<i16> {
 }
 
 fn default_shard_count() -> u32 { 1 }
+fn default_codec_name() -> String { "delta-zstd".into() }
+
+/// Codecs lossless suportados por bloco no formato `.nsg` (`NSG1` retrocompatível).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockCodec {
+    /// 1ª ordem Delta (AVX2/NEON) + Zstd (padrão clássico).
+    DeltaZstd,
+    /// 2ª ordem Delta-of-Delta + Zstd (ótimo p/ EEG/LFP suave).
+    DodZstd,
+    /// Preditor linear adaptativo LPC ordem 2 (Levinson-Durbin Q12 exato) + Zstd.
+    Lpc2Zstd,
+    /// 1ª ordem Delta + LZ4 puro Rust (`lz4_flex`, ultra-rápido p/ hot-path).
+    DeltaLz4,
+    /// Escolhe automaticamente por canal o menor tamanho entre Delta/DoD/LPC2 + Zstd.
+    Auto,
+}
+
+impl BlockCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlockCodec::DeltaZstd => "delta-zstd",
+            BlockCodec::DodZstd => "dod-zstd",
+            BlockCodec::Lpc2Zstd => "lpc2-zstd",
+            BlockCodec::DeltaLz4 => "delta-lz4",
+            BlockCodec::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "delta-zstd" | "delta" | "zstd" => Some(BlockCodec::DeltaZstd),
+            "dod-zstd" | "dod" | "delta-of-delta" => Some(BlockCodec::DodZstd),
+            "lpc2-zstd" | "lpc2" | "lpc" => Some(BlockCodec::Lpc2Zstd),
+            "delta-lz4" | "lz4" => Some(BlockCodec::DeltaLz4),
+            "auto" => Some(BlockCodec::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// Delta-of-Delta (2ª ordem) exato com aritmética wrapping em `i16`.
+pub fn dod_encode(samples: &[i16]) -> Vec<i16> {
+    let n = samples.len();
+    let mut out = vec![0i16; n];
+    if n == 0 { return out; }
+    out[0] = samples[0];
+    if n == 1 { return out; }
+    out[1] = samples[1].wrapping_sub(samples[0]);
+    for i in 2..n {
+        let pred = samples[i - 1].wrapping_mul(2).wrapping_sub(samples[i - 2]);
+        out[i] = samples[i].wrapping_sub(pred);
+    }
+    out
+}
+
+pub fn dod_decode(residuals: &[i16]) -> Vec<i16> {
+    let n = residuals.len();
+    let mut out = vec![0i16; n];
+    if n == 0 { return out; }
+    out[0] = residuals[0];
+    if n == 1 { return out; }
+    out[1] = out[0].wrapping_add(residuals[1]);
+    for i in 2..n {
+        let pred = out[i - 1].wrapping_mul(2).wrapping_sub(out[i - 2]);
+        out[i] = pred.wrapping_add(residuals[i]);
+    }
+    out
+}
+
+/// Preditor linear adaptativo LPC ordem 2 (Levinson-Durbin em ponto fixo Q12,
+/// 100% lossless bit-exato): armazena `[q1, q2, residuais...]` como `Vec<i16>`.
+pub fn lpc2_encode(samples: &[i16]) -> Vec<i16> {
+    let n = samples.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // Estima autocorrelação (r0, r1, r2) sobre até 4096 amostras
+    let lim = n.min(4096);
+    let (mut r0, mut r1, mut r2) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..lim {
+        let x = samples[i] as f64;
+        r0 += x * x;
+        if i >= 1 { r1 += x * (samples[i - 1] as f64); }
+        if i >= 2 { r2 += x * (samples[i - 2] as f64); }
+    }
+    let (a1, a2) = if r0 > 1e-6 {
+        let k1 = (r1 / r0).clamp(-0.99, 0.99);
+        let e1 = r0 * (1.0 - k1 * k1);
+        let k2 = if e1 > 1e-6 {
+            ((r2 - k1 * r1) / e1).clamp(-0.99, 0.99)
+        } else {
+            0.0
+        };
+        ((k1 - k2 * k1).clamp(-1.99, 1.99), k2.clamp(-1.99, 1.99))
+    } else {
+        (1.0, 0.0)
+    };
+    let q1 = (a1 * 4096.0).round() as i16;
+    let q2 = (a2 * 4096.0).round() as i16;
+
+    let mut out = Vec::with_capacity(n + 2);
+    out.push(q1);
+    out.push(q2);
+    out.push(samples[0]);
+    if n >= 2 {
+        out.push(samples[1].wrapping_sub(samples[0]));
+    }
+    for i in 2..n {
+        let pred = (((q1 as i32) * (samples[i - 1] as i32)
+            + (q2 as i32) * (samples[i - 2] as i32)) >> 12) as i16;
+        out.push(samples[i].wrapping_sub(pred));
+    }
+    out
+}
+
+pub fn lpc2_decode(encoded: &[i16]) -> io::Result<Vec<i16>> {
+    if encoded.is_empty() {
+        return Ok(Vec::new());
+    }
+    if encoded.len() < 3 {
+        return Err(io_invalid("bloco LPC2 truncado"));
+    }
+    let q1 = encoded[0] as i32;
+    let q2 = encoded[1] as i32;
+    let res = &encoded[2..];
+    let n = res.len();
+    let mut out = vec![0i16; n];
+    out[0] = res[0];
+    if n >= 2 {
+        out[1] = out[0].wrapping_add(res[1]);
+    }
+    for i in 2..n {
+        let pred = ((q1 * (out[i - 1] as i32) + q2 * (out[i - 2] as i32)) >> 12) as i16;
+        out[i] = pred.wrapping_add(res[i]);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodecBenchRow {
+    pub codec: String,
+    pub raw_bytes: usize,
+    pub compressed_bytes: usize,
+    pub ratio: f64,
+    pub encode_us: f64,
+    pub decode_us: f64,
+    pub encode_mb_s: f64,
+    pub decode_mb_s: f64,
+}
+
+/// Benchmark reproduzível comparando Delta+Zstd, DoD+Zstd, LPC2+Zstd e Delta+LZ4
+/// sobre um mesmo vetor de amostras (garantindo roundtrip bit-exato).
+pub fn bench_codecs(samples: &[i16]) -> io::Result<Vec<CodecBenchRow>> {
+    let raw_bytes = samples.len() * 2;
+    let mut out = Vec::new();
+    let mut comp = WorkerCompressor::new();
+    for codec in [
+        BlockCodec::DeltaZstd,
+        BlockCodec::DodZstd,
+        BlockCodec::Lpc2Zstd,
+        BlockCodec::DeltaLz4,
+    ] {
+        let t0 = std::time::Instant::now();
+        let (encoded_bytes, crc, raw_len) = encode_samples_with_codec(samples, codec, &mut comp)?;
+        let enc_s = t0.elapsed().as_secs_f64().max(1e-9);
+
+        let t1 = std::time::Instant::now();
+        let decoded = decode_samples_with_codec(&encoded_bytes, raw_len, crc, codec)?;
+        let dec_s = t1.elapsed().as_secs_f64().max(1e-9);
+        if decoded != samples {
+            return Err(io_invalid(format!("codec {} falhou no roundtrip lossless!", codec.as_str())));
+        }
+        let comp_bytes = encoded_bytes.len();
+        let mb = raw_bytes as f64 / 1e6;
+        out.push(CodecBenchRow {
+            codec: codec.as_str().into(),
+            raw_bytes,
+            compressed_bytes: comp_bytes,
+            ratio: raw_bytes as f64 / comp_bytes.max(1) as f64,
+            encode_us: enc_s * 1e6,
+            decode_us: dec_s * 1e6,
+            encode_mb_s: mb / enc_s,
+            decode_mb_s: mb / dec_s,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_samples_with_codec(
+    samples: &[i16],
+    codec: BlockCodec,
+    comp: &mut WorkerCompressor,
+) -> io::Result<(Vec<u8>, u32, usize)> {
+    let transformed = match codec {
+        BlockCodec::DeltaZstd | BlockCodec::DeltaLz4 | BlockCodec::Auto => delta_encode(samples),
+        BlockCodec::DodZstd => dod_encode(samples),
+        BlockCodec::Lpc2Zstd => lpc2_encode(samples),
+    };
+    #[cfg(target_endian = "little")]
+    let raw: &[u8] = i16s_as_le_bytes(&transformed);
+    #[cfg(not(target_endian = "little"))]
+    let raw_owned = i16s_to_le_bytes(&transformed);
+    #[cfg(not(target_endian = "little"))]
+    let raw: &[u8] = raw_owned.as_slice();
+
+    let crc = crc32(raw);
+    let raw_len = raw.len();
+    let compressed = match codec {
+        BlockCodec::DeltaLz4 => lz4_flex::block::compress(raw),
+        _ => comp.compress(raw)?,
+    };
+    Ok((compressed, crc, raw_len))
+}
+
+fn decode_samples_with_codec(
+    comp: &[u8],
+    raw_len: usize,
+    expected_crc: u32,
+    codec: BlockCodec,
+) -> io::Result<Vec<i16>> {
+    let raw = match codec {
+        BlockCodec::DeltaLz4 => lz4_flex::block::decompress(comp, raw_len)
+            .map_err(|e| io_invalid(format!("lz4: {e}")))?,
+        _ => {
+            thread_local! {
+                static ZSTD_DEC: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            ZSTD_DEC.with(|cell| -> io::Result<Vec<u8>> {
+                let mut opt = cell.borrow_mut();
+                if opt.is_none() {
+                    *opt = Some(
+                        zstd::bulk::Decompressor::new()
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
+                    );
+                }
+                opt.as_mut()
+                    .unwrap()
+                    .decompress(comp, raw_len)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+            })?
+        }
+    };
+    if raw.len() != raw_len || crc32(&raw) != expected_crc {
+        return Err(io_invalid("CRC/tamanho do bloco divergem (corrupção em disco?)"));
+    }
+    let vals = le_bytes_to_i16s(&raw);
+    match codec {
+        BlockCodec::DeltaZstd | BlockCodec::DeltaLz4 | BlockCodec::Auto => Ok(delta_decode(&vals)),
+        BlockCodec::DodZstd => Ok(dod_decode(&vals)),
+        BlockCodec::Lpc2Zstd => lpc2_decode(&vals),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentHeader {
@@ -212,6 +466,12 @@ pub struct SegmentHeader {
     pub shard_index: u32,
     #[serde(default = "default_shard_count")]
     pub shard_count: u32,
+    /// Codec padrão do segmento (`delta-zstd`, `dod-zstd`, `lpc2-zstd`, `delta-lz4`, `auto`).
+    #[serde(default = "default_codec_name")]
+    pub codec: String,
+    /// Codec efetivo escolhido por bloco (preenchido quando `codec == "auto"`).
+    #[serde(default)]
+    pub block_codecs: Vec<String>,
     pub sample_rate_hz: f64,
     pub n_samples_per_channel: usize,
     pub clock: ClockSync,
@@ -242,6 +502,7 @@ struct Prepared {
     raw_len: usize,
     crc: u32,
     compressed: Vec<u8>,
+    chosen_codec: BlockCodec,
 }
 
 /// Compressor Zstd reutilizável por worker (evita alocar/destruir CCtx por canal).
@@ -280,18 +541,28 @@ impl WorkerCompressor {
     }
 }
 
-fn prepare_block(chunk: &SignalChunk, c: usize, comp: &mut WorkerCompressor) -> io::Result<Prepared> {
+fn prepare_block(
+    chunk: &SignalChunk,
+    c: usize,
+    codec: BlockCodec,
+    comp: &mut WorkerCompressor,
+) -> io::Result<Prepared> {
     let samples = chunk.channel(c);
     let stats = channel_stats(samples, chunk.sample_rate_hz);
-    let delta = delta_encode(samples);
-    #[cfg(target_endian = "little")]
-    let raw: &[u8] = i16s_as_le_bytes(&delta);
-    #[cfg(not(target_endian = "little"))]
-    let raw_owned = i16s_to_le_bytes(&delta);
-    #[cfg(not(target_endian = "little"))]
-    let raw: &[u8] = raw_owned.as_slice();
-    let compressed = comp.compress(raw)?;
-    Ok(Prepared { stats, raw_len: raw.len(), crc: crc32(raw), compressed })
+    if codec == BlockCodec::Auto {
+        let mut best: Option<(BlockCodec, Vec<u8>, u32, usize)> = None;
+        for cand in [BlockCodec::DeltaZstd, BlockCodec::DodZstd, BlockCodec::Lpc2Zstd] {
+            let (compressed, crc, raw_len) = encode_samples_with_codec(samples, cand, comp)?;
+            let better = best.as_ref().map(|b| compressed.len() < b.1.len()).unwrap_or(true);
+            if better {
+                best = Some((cand, compressed, crc, raw_len));
+            }
+        }
+        let (chosen_codec, compressed, crc, raw_len) = best.unwrap();
+        return Ok(Prepared { stats, raw_len, crc, compressed, chosen_codec });
+    }
+    let (compressed, crc, raw_len) = encode_samples_with_codec(samples, codec, comp)?;
+    Ok(Prepared { stats, raw_len, crc, compressed, chosen_codec: codec })
 }
 
 fn encode_block_header(
@@ -344,13 +615,24 @@ fn decode_block_header(bh: &[u8], data_offset: u64) -> BlockMeta {
     BlockMeta { channel_idx, n_samples, raw_len, comp_len, crc32: crc, stats, data_offset }
 }
 
-/// Escreve um `SignalChunk` como segmento imutável. Falha se `path` já existir
-/// (segmentos nunca são sobrescritos — invariante do projeto).
+/// Escreve um `SignalChunk` como segmento imutável usando o codec padrão (`DeltaZstd`).
 pub fn write_segment(
     path: impl AsRef<Path>,
     seq: u64,
     chunk: &SignalChunk,
     clock: ClockSync,
+) -> io::Result<SegmentInfo> {
+    write_segment_with_codec(path, seq, chunk, clock, BlockCodec::DeltaZstd)
+}
+
+/// Escreve um `SignalChunk` como segmento imutável com seleção explícita de codec
+/// (`DeltaZstd`, `DodZstd`, `Lpc2Zstd`, `DeltaLz4` ou `Auto` por canal).
+pub fn write_segment_with_codec(
+    path: impl AsRef<Path>,
+    seq: u64,
+    chunk: &SignalChunk,
+    clock: ClockSync,
+    codec: BlockCodec,
 ) -> io::Result<SegmentInfo> {
     let path = path.as_ref().to_path_buf();
     if path.exists() {
@@ -359,36 +641,15 @@ pub fn write_segment(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let header = SegmentHeader {
-        version: SEGMENT_VERSION,
-        session_id: chunk.session_id.clone(),
-        seq,
-        start_device_ts_ns: chunk.start_device_ts_ns,
-        end_device_ts_ns: chunk.end_device_ts_ns,
-        start_ingest_ts_ns: chunk.start_ingest_ts_ns,
-        n_channels: chunk.n_channels(),
-        channel_names: chunk.channel_names.clone(),
-        missing_channels: chunk.missing_channels.clone(),
-        channel_scales: chunk.channel_scales.clone(),
-        channel_offsets: chunk.channel_offsets.clone(),
-        shard_index: chunk.shard_index,
-        shard_count: chunk.shard_count.max(1),
-        sample_rate_hz: chunk.sample_rate_hz,
-        n_samples_per_channel: chunk.n_samples_per_channel(),
-        clock,
-        created_at_unix: unix_now(),
-    };
-    let header_json = serde_json::to_vec(&header)
-        .map_err(|e| io_invalid(format!("header: {e}")))?;
 
-    // Prepara os blocos em paralelo (stats + Delta + Zstd são CPU-bound e
+    // Prepara os blocos em paralelo (stats + preditor + Zstd/LZ4 são CPU-bound e
     // independentes por canal); cada worker reutiliza seu próprio CCtx Zstd.
     let nch = chunk.n_channels();
     let prepared: Vec<Prepared> = {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(nch.max(1));
         if workers <= 1 || nch < 8 {
             let mut comp = WorkerCompressor::new();
-            (0..nch).map(|c| prepare_block(chunk, c, &mut comp)).collect::<io::Result<Vec<_>>>()?
+            (0..nch).map(|c| prepare_block(chunk, c, codec, &mut comp)).collect::<io::Result<Vec<_>>>()?
         } else {
             let per = (nch + workers - 1) / workers;
             std::thread::scope(|scope| {
@@ -398,7 +659,7 @@ pub fn write_segment(
                     let end = (start + per).min(nch);
                     handles.push(scope.spawn(move || {
                         let mut comp = WorkerCompressor::new();
-                        (start..end).map(|c| prepare_block(chunk, c, &mut comp)).collect::<io::Result<Vec<_>>>()
+                        (start..end).map(|c| prepare_block(chunk, c, codec, &mut comp)).collect::<io::Result<Vec<_>>>()
                     }));
                     start = end;
                 }
@@ -414,6 +675,35 @@ pub fn write_segment(
             })?
         }
     };
+
+    let block_codecs: Vec<String> = if codec == BlockCodec::Auto {
+        prepared.iter().map(|p| p.chosen_codec.as_str().to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let header = SegmentHeader {
+        version: SEGMENT_VERSION,
+        session_id: chunk.session_id.clone(),
+        seq,
+        start_device_ts_ns: chunk.start_device_ts_ns,
+        end_device_ts_ns: chunk.end_device_ts_ns,
+        start_ingest_ts_ns: chunk.start_ingest_ts_ns,
+        n_channels: chunk.n_channels(),
+        channel_names: chunk.channel_names.clone(),
+        missing_channels: chunk.missing_channels.clone(),
+        channel_scales: chunk.channel_scales.clone(),
+        channel_offsets: chunk.channel_offsets.clone(),
+        shard_index: chunk.shard_index,
+        shard_count: chunk.shard_count.max(1),
+        codec: codec.as_str().into(),
+        block_codecs,
+        sample_rate_hz: chunk.sample_rate_hz,
+        n_samples_per_channel: chunk.n_samples_per_channel(),
+        clock,
+        created_at_unix: unix_now(),
+    };
+    let header_json = serde_json::to_vec(&header)
+        .map_err(|e| io_invalid(format!("header: {e}")))?;
 
     let mut block_stats = Vec::with_capacity(nch);
     let mut bytes_raw = 0usize;
@@ -581,6 +871,15 @@ impl SegmentReader {
         Ok(Some(blocks))
     }
 
+    fn codec_for_channel(&self, channel_idx: usize) -> BlockCodec {
+        if let Some(name) = self.header.block_codecs.get(channel_idx) {
+            if let Some(c) = BlockCodec::parse(name) {
+                return c;
+            }
+        }
+        BlockCodec::parse(&self.header.codec).unwrap_or(BlockCodec::DeltaZstd)
+    }
+
     fn read_block_raw(&self, block: &BlockMeta) -> io::Result<Vec<i16>> {
         if block.raw_len == 0 {
             return Ok(Vec::new());
@@ -597,31 +896,14 @@ impl SegmentReader {
             file.seek(SeekFrom::Start(block.data_offset))?;
             file.read_exact(&mut comp)?;
         }
-        thread_local! {
-            static ZSTD_DEC: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-                const { std::cell::RefCell::new(None) };
-        }
-        let raw = ZSTD_DEC.with(|cell| -> io::Result<Vec<u8>> {
-            let mut opt = cell.borrow_mut();
-            if opt.is_none() {
-                *opt = Some(
-                    zstd::bulk::Decompressor::new()
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
-                );
-            }
-            opt.as_mut()
-                .unwrap()
-                .decompress(&comp, block.raw_len)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-        })?;
-        if raw.len() != block.raw_len || crc32(&raw) != block.crc32 {
-            return Err(io_invalid(format!(
-                "CRC/tamanho do bloco do canal {} divergem (corrupção em disco?)",
-                block.channel_idx
-            )));
-        }
-        let deltas = le_bytes_to_i16s(&raw);
-        Ok(delta_decode(&deltas))
+        let codec = self.codec_for_channel(block.channel_idx);
+        decode_samples_with_codec(&comp, block.raw_len, block.crc32, codec).map_err(|e| {
+            io_invalid(format!(
+                "bloco do canal {} ({}): {e}",
+                block.channel_idx,
+                codec.as_str()
+            ))
+        })
     }
 
     /// Lê um canal aplicando predicado de pruning sobre o zone map.
@@ -927,5 +1209,65 @@ mod tests {
         let h: SegmentHeader = serde_json::from_str(legacy).unwrap();
         assert_eq!(h.shard_index, 0);
         assert_eq!(h.shard_count, 1);
+        assert_eq!(h.codec, "delta-zstd");
+    }
+
+    #[test]
+    fn codecs_lossless_dod_lpc2_lz4_auto_e_bench() {
+        // Sinal neural suave + extremos i16 para provar 100% lossless bit-exato
+        let mut samples: Vec<i16> = (0..4000)
+            .map(|i| {
+                let t = i as f64 / 250.0;
+                ((t * 10.0 * std::f64::consts::TAU).sin() * 4000.0
+                    + (t * 22.0 * std::f64::consts::TAU).cos() * 1200.0) as i16
+            })
+            .collect();
+        samples[10] = i16::MIN;
+        samples[11] = i16::MAX;
+        samples[12] = i16::MIN;
+
+        assert_eq!(dod_decode(&dod_encode(&samples)), samples);
+        assert_eq!(lpc2_decode(&lpc2_encode(&samples)).unwrap(), samples);
+
+        let bench = bench_codecs(&samples).unwrap();
+        assert_eq!(bench.len(), 4);
+        assert!(bench.iter().all(|b| b.ratio > 1.0));
+
+        // Roundtrip de segmento .nsg em cada codec (incluindo Auto e DeltaLz4)
+        let dir = std::env::temp_dir();
+        for codec in [
+            BlockCodec::DeltaZstd,
+            BlockCodec::DodZstd,
+            BlockCodec::Lpc2Zstd,
+            BlockCodec::DeltaLz4,
+            BlockCodec::Auto,
+        ] {
+            let p = dir.join(format!("nsdb_codec_{}_{}.nsg", codec.as_str(), std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            let mut data = Vec::with_capacity(samples.len() * 2);
+            data.extend_from_slice(&samples);
+            data.extend_from_slice(&samples);
+            let chunk = SignalChunk {
+                session_id: "s-codec".into(),
+                channel_names: vec!["C3".into(), "C4".into()],
+                missing_channels: Vec::new(),
+                channel_scales: Vec::new(),
+                channel_offsets: Vec::new(),
+                shard_index: 0,
+                shard_count: 1,
+                sample_rate_hz: 250.0,
+                start_device_ts_ns: 0,
+                end_device_ts_ns: 16_000_000_000,
+                start_ingest_ts_ns: 0,
+                data,
+            };
+            write_segment_with_codec(&p, 0, &chunk, ClockSync::new(0, 0), codec).unwrap();
+            let reader = SegmentReader::open(&p).unwrap();
+            assert_eq!(reader.header.codec, codec.as_str());
+            assert_eq!(reader.read_channel(0).unwrap(), samples);
+            assert_eq!(reader.read_channel(1).unwrap(), samples);
+            assert_eq!(reader.verify().unwrap(), 2);
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

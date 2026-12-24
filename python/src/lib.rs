@@ -944,6 +944,117 @@ impl PyDatabase {
     fn audit_log(&self, py: Python<'_>, limit: usize, action: Option<String>) -> PyResult<Py<PyAny>> {
         to_py(py, &self.db.audit_log(limit, action.as_deref()).map_err(err)?)
     }
+
+    // ---------- v0.6.0: Codecs, BIDS, NWB 2.x, Zone Map de Sessão & EXPLAIN ANALYZE ----------
+
+    #[pyo3(signature = (session_id=None, edf_path=None))]
+    fn bench_codecs(
+        &self,
+        py: Python<'_>,
+        session_id: Option<String>,
+        edf_path: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let edf_p = edf_path.map(std::path::PathBuf::from);
+        to_py(py, &self.db.bench_codecs(session_id.as_deref(), edf_p.as_deref()).map_err(err)?)
+    }
+
+    #[pyo3(signature = (session_id, bids_dir, modality="eeg"))]
+    fn export_bids(&self, py: Python<'_>, session_id: String, bids_dir: String, modality: &str) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.export_bids(&session_id, &bids_dir, modality).map_err(err)?)
+    }
+
+    #[pyo3(signature = (bids_dir, flush_seconds=4))]
+    fn import_bids(&self, py: Python<'_>, bids_dir: String, flush_seconds: usize) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.import_bids(&bids_dir, flush_seconds).map_err(err)?)
+    }
+
+    fn export_nwb_json(&self, py: Python<'_>, session_id: String, out_path: String) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.export_nwb_json(&session_id, &out_path).map_err(err)?)
+    }
+
+    /// Exporta diretamente para arquivo HDF5 `.nwb` usando `pynwb` (requer `pip install pynwb`).
+    fn to_nwb(&self, py: Python<'_>, session_id: String, out_nwb_path: String) -> PyResult<String> {
+        let sig = self.db.read_signal(&session_id, None, None, None).map_err(err)?;
+        let nch = sig.channel_names.len();
+        let ns = sig.n_samples;
+        let np = py.import("numpy")?;
+        let pynwb = py.import("pynwb").map_err(|_| {
+            PyErr::new::<pyo3::exceptions::PyImportError, _>(
+                "pynwb não instalado (instale com `pip install pynwb` ou use `export_nwb_json`)",
+            )
+        })?;
+        let dt_mod = py.import("datetime")?;
+        let tz_utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+        let now_dt = dt_mod.getattr("datetime")?.call_method1("now", (tz_utc,))?;
+
+        // data shape [n_samples, n_channels] (convenção NWB ElectricalSeries)
+        let flat = np.call_method1("array", (sig.data_uv,))?;
+        let arr2d = flat.call_method1("reshape", ((nch, ns),))?.getattr("T")?;
+
+        let kwargs = pyo3::types::PyDict::new(py);
+        kwargs.set_item("session_description", format!("Neural-SGBD export ({session_id})"))?;
+        kwargs.set_item("identifier", format!("nsdb-{session_id}"))?;
+        kwargs.set_item("session_start_time", now_dt)?;
+        let nwbfile = pynwb.getattr("NWBFile")?.call((), Some(&kwargs))?;
+
+        let dev = nwbfile.call_method1("create_device", ("Neural-SGBD",))?;
+        let eg_kw = pyo3::types::PyDict::new(py);
+        eg_kw.set_item("name", "electrodes")?;
+        eg_kw.set_item("description", "Neural-SGBD electrode group")?;
+        eg_kw.set_item("location", "cortex")?;
+        eg_kw.set_item("device", &dev)?;
+        let egroup = nwbfile.call_method("create_electrode_group", (), Some(&eg_kw))?;
+        for ch in &sig.channel_names {
+            let ek = pyo3::types::PyDict::new(py);
+            ek.set_item("location", ch.as_str())?;
+            ek.set_item("group", &egroup)?;
+            nwbfile.call_method("add_electrode", (), Some(&ek))?;
+        }
+        let region_kw = pyo3::types::PyDict::new(py);
+        region_kw.set_item("region", (0..nch).collect::<Vec<usize>>())?;
+        region_kw.set_item("description", "all channels")?;
+        let region = nwbfile.call_method("create_electrode_table_region", (), Some(&region_kw))?;
+
+        let es_kw = pyo3::types::PyDict::new(py);
+        es_kw.set_item("name", "ElectricalSeries")?;
+        es_kw.set_item("data", arr2d)?;
+        es_kw.set_item("electrodes", region)?;
+        es_kw.set_item("starting_time", 0.0f64)?;
+        es_kw.set_item("rate", sig.sample_rate_hz)?;
+        es_kw.set_item("conversion", 1e-6f64)?;
+        let es = pynwb.getattr("ecephys")?.getattr("ElectricalSeries")?.call((), Some(&es_kw))?;
+        nwbfile.call_method1("add_acquisition", (es,))?;
+
+        let io_cls = pynwb.getattr("NWBHDF5IO")?;
+        let io_obj = io_cls.call1((out_nwb_path.as_str(), "w"))?;
+        io_obj.call_method1("write", (nwbfile,))?;
+        io_obj.call_method0("close")?;
+        Ok(out_nwb_path)
+    }
+
+    fn session_zone_map(&self, py: Python<'_>, session_id: String) -> PyResult<Py<PyAny>> {
+        to_py(py, &self.db.session_zone_map(&session_id).map_err(err)?)
+    }
+
+    #[pyo3(signature = (session_id, duration_s=1.0, step_s=1.0, max_clipping=0.01, car=false))]
+    fn explain_analyze(
+        &self,
+        py: Python<'_>,
+        session_id: String,
+        duration_s: f64,
+        step_s: f64,
+        max_clipping: f64,
+        car: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = nsdb::service::QueryWindowsOpts {
+            duration_s,
+            step_s,
+            max_clipping,
+            car,
+            ..Default::default()
+        };
+        to_py(py, &self.db.explain_analyze(&session_id, &opts).map_err(err)?)
+    }
 }
 
 /// Extrai e verifica um container `.nsdb` para `dest_dir`.

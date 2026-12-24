@@ -65,6 +65,8 @@ enum Cmd {
         #[arg(long, default_value_t = 1)] shards: usize,
         /// WAL via io_uring (build --features io-uring; fallback std)
         #[arg(long)] uring: bool,
+        /// Codec lossless por bloco: delta-zstd | dod-zstd | lpc2-zstd | delta-lz4 | auto
+        #[arg(long, default_value = "delta-zstd")] codec: String,
     },
     /// Importa EDF/EDF+ (ex.: PhysioNet eegmmidb) para WAL+segmentos+catálogo
     ImportEdf {
@@ -385,6 +387,44 @@ enum Cmd {
         #[arg(long, default_value_t = 256)] channels: usize,
         #[arg(long, default_value_t = 20000)] rate: usize,
         #[arg(long, default_value_t = 2)] seconds: usize,
+        /// Codec lossless: delta-zstd | dod-zstd | lpc2-zstd | delta-lz4 | auto
+        #[arg(long, default_value = "delta-zstd")] codec: String,
+    },
+    /// Benchmark comparativo de codecs lossless (Delta+Zstd vs DoD+Zstd vs LPC2+Zstd vs Delta+LZ4)
+    BenchCodecs {
+        /// Sessão existente (opcional; se omitido usa sinal neural sintético)
+        #[arg(long)] session: Option<String>,
+        /// Arquivo EDF/BDF real opcional
+        #[arg(long)] edf: Option<PathBuf>,
+    },
+    /// Exporta uma sessão para diretório BIDS v1.9 (EEG-BIDS ou iEEG-BIDS)
+    ExportBids {
+        #[arg(long)] session: String,
+        #[arg(long)] to: PathBuf,
+        /// Modalidade BIDS: eeg | ieeg
+        #[arg(long, default_value = "eeg")] modality: String,
+    },
+    /// Importa um dataset BIDS (EEG-BIDS / iEEG-BIDS: EDF/BDF + *_events.tsv)
+    ImportBids {
+        #[arg(long)] path: PathBuf,
+        #[arg(long, default_value_t = 4)] flush_seconds: usize,
+    },
+    /// Exporta uma sessão completa em estrutura NWB 2.7 (JSON estruturado)
+    ExportNwb {
+        #[arg(long)] session: String,
+        #[arg(long)] to: PathBuf,
+    },
+    /// Zone map agregado por sessão (lido só dos footers NIDX, 0 blocos descomprimidos)
+    ZoneMap {
+        #[arg(long)] session: String,
+    },
+    /// EXPLAIN ANALYZE detalhado de SIGNAL_WINDOWS (blocos lidos/podados, bytes, codecs, latência)
+    Explain {
+        #[arg(long)] session: String,
+        #[arg(long, default_value_t = 1.0)] duration_s: f64,
+        #[arg(long, default_value_t = 1.0)] step_s: f64,
+        #[arg(long, default_value_t = 0.01)] max_clipping: f64,
+        #[arg(long)] car: bool,
     },
 }
 
@@ -632,12 +672,15 @@ fn main() -> Result<()> {
         Cmd::Shell => {
             run_shell(&db)?;
         }
-        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers, shards, uring } => {
+        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers, shards, uring, codec } => {
+            let block_codec = neuralsgbd_storage::BlockCodec::parse(&codec)
+                .with_context(|| format!("codec inválido '{codec}' (use delta-zstd|dod-zstd|lpc2-zstd|delta-lz4|auto)"))?;
             let opts = service::IngestOpts {
                 session_id: session, subject_id: subject, protocol,
                 channels, sample_rate_hz: rate, seconds, flush_seconds,
                 frame_samples: 256,
-                seed, sync_wal: true, wal_sync_every_frames: 1, shard_count: shards, io_uring: uring, amplitude: 8000.0,
+                seed, sync_wal: true, wal_sync_every_frames: 1, shard_count: shards, io_uring: uring,
+                amplitude: 8000.0, codec: block_codec,
             };
             let report = service::ingest_synthetic(&db, &opts)?;
             print_json(&report);
@@ -1236,24 +1279,103 @@ fn main() -> Result<()> {
             })?;
             println!("{scale}={score} registrado para {subject} (join longitudinal com sessões habilitado)");
         }
-        Cmd::Bench { channels, rate, seconds } => {
+        Cmd::Bench { channels, rate, seconds, codec } => {
+            let block_codec = neuralsgbd_storage::BlockCodec::parse(&codec)
+                .with_context(|| format!("codec inválido '{codec}'"))?;
             let opts = service::IngestOpts {
                 session_id: format!("bench-{}ch-{}hz", channels, rate),
                 subject_id: "BENCH".into(), protocol: "BENCH".into(),
                 channels, sample_rate_hz: rate, seconds,
                 frame_samples: 256, flush_seconds: 4, seed: 7,
-                sync_wal: false, wal_sync_every_frames: 0, shard_count: 1, io_uring: false, amplitude: 8000.0,
+                sync_wal: false, wal_sync_every_frames: 0, shard_count: 1, io_uring: false,
+                amplitude: 8000.0, codec: block_codec,
             };
             let r = service::ingest_synthetic(&db, &opts)?;
             let ratio = if r.segments.is_empty() { 0.0 } else {
                 r.segments.iter().map(|s| s.compression_ratio).sum::<f64>() / r.segments.len() as f64
             };
-            println!("=== BENCH ingestão sintética (WAL sem fsync por frame; inclui geração do sinal) ===");
+            println!("=== BENCH ingestão sintética (WAL sem fsync por frame; codec={}) ===", block_codec.as_str());
             println!("canais × Hz        : {} × {} = {} (canal·amostras/s)", channels, rate, channels * rate);
             println!("volume bruto       : {:.1} MB em {}s de sinal", r.raw_bytes as f64 / 1e6, seconds);
             println!("vazão WAL+segmento : {:.1} MB/s ({} ms wall)", r.throughput_mb_s, r.elapsed_ms);
-            println!("compressão média   : {:.2}× (Delta+Zstd)", ratio);
+            println!("compressão média   : {:.2}× ({})", ratio, block_codec.as_str());
             println!("WAL                : {:.1} MB · drift estimado {:.1} ppm", r.wal_bytes as f64 / 1e6, r.clock_drift_ppm);
+        }
+        Cmd::BenchCodecs { session, edf } => {
+            let rows = service::bench_codecs_report(&db, session.as_deref(), edf.as_deref())?;
+            if format == OutputFormat::Json {
+                print_json(&rows);
+            } else {
+                println!("{:<12} {:>10} {:>10} {:>7} {:>10} {:>10}", "CODEC", "RAW (B)", "COMP (B)", "RATIO", "ENC MB/s", "DEC MB/s");
+                for r in &rows {
+                    println!(
+                        "{:<12} {:>10} {:>10} {:>6.2}x {:>10.1} {:>10.1}",
+                        r.codec, r.raw_bytes, r.compressed_bytes, r.ratio, r.encode_mb_s, r.decode_mb_s
+                    );
+                }
+            }
+        }
+        Cmd::ExportBids { session, to, modality } => {
+            let rep = service::export_bids(&db, &session, &to, &modality)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "BIDS ({}) exportado → {} ({}ch × {} amostras, {} evento(s))",
+                    rep.modality, rep.edf_path, rep.n_channels, rep.n_samples, rep.n_events
+                );
+            }
+        }
+        Cmd::ImportBids { path, flush_seconds } => {
+            let rep = service::import_bids(&db, &path, flush_seconds)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "BIDS importado de {}: {} run(s), {} evento(s) → sessões: {}",
+                    rep.bids_dir, rep.runs_imported, rep.total_events, rep.sessions.join(", ")
+                );
+            }
+        }
+        Cmd::ExportNwb { session, to } => {
+            let rep = service::export_nwb_json(&db, &session, &to)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "NWB {} exportado → {} ({}ch × {} amostras, {} anotações, {} trials, {} bytes)",
+                    rep.nwb_version, rep.path, rep.n_channels, rep.n_samples,
+                    rep.n_annotations, rep.n_trials, rep.bytes_written
+                );
+            }
+        }
+        Cmd::ZoneMap { session } => {
+            let zm = service::session_zone_map(&db, &session)?;
+            if format == OutputFormat::Json {
+                print_json(&zm);
+            } else {
+                println!(
+                    "zone-map '{}': {} seg(s) · {:.2}s · codecs=[{}] · {:.2}× ({:.2}→{:.2} MB) · blocos={} (flatline={}) · RMS [{:.1}..{:.1}] · clip_max={:.2}%",
+                    zm.session_id, zm.segments, zm.duration_s, zm.codecs.join(","),
+                    zm.compression_ratio, zm.bytes_raw as f64 / 1e6, zm.bytes_compressed as f64 / 1e6,
+                    zm.total_blocks, zm.flatline_blocks, zm.min_rms, zm.max_rms, zm.max_clipping_ratio * 100.0
+                );
+            }
+        }
+        Cmd::Explain { session, duration_s, step_s, max_clipping, car } => {
+            let opts = service::QueryWindowsOpts {
+                duration_s,
+                step_s,
+                max_clipping,
+                car,
+                ..Default::default()
+            };
+            let rep = service::explain_analyze_windows(&db, &session, &opts)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!("{}", rep.plan_text);
+            }
         }
     }
     Ok(())

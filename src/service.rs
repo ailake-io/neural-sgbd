@@ -11,7 +11,10 @@ use neuralsgbd_dsp::{
     channel_stats, re_reference_car, signal_window_starts, synthetic_channel, window_channel_stats,
     window_channel_stats_f32,
 };
-use neuralsgbd_storage::{read_wal, recover_wal, write_segment, LiveHub, RingBuffer, SegmentReader};
+use neuralsgbd_storage::{
+    read_wal, recover_wal, write_segment, write_segment_with_codec, BlockCodec, LiveHub, RingBuffer,
+    SegmentReader,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +60,8 @@ pub struct IngestOpts {
     /// WAL via io_uring quando disponível (feature `io-uring`).
     pub io_uring: bool,
     pub amplitude: f64,
+    /// Codec lossless por bloco (`delta-zstd`, `dod-zstd`, `lpc2-zstd`, `delta-lz4`, `auto`).
+    pub codec: BlockCodec,
 }
 
 impl Default for IngestOpts {
@@ -76,6 +81,7 @@ impl Default for IngestOpts {
             shard_count: 1,
             io_uring: false,
             amplitude: 8000.0,
+            codec: BlockCodec::DeltaZstd,
         }
     }
 }
@@ -213,7 +219,7 @@ pub fn ingest_synthetic(db: &Path, opts: &IngestOpts) -> Result<IngestReport> {
                 format!("{}_{:06}_{}.nsg", opts.session_id, seg_seq, chunk.start_device_ts_ns)
             };
             let rel = format!("segments/{file_name}");
-            let info = write_segment(seg_dir(db).join(&file_name), seg_seq, &chunk, clock)
+            let info = write_segment_with_codec(seg_dir(db).join(&file_name), seg_seq, &chunk, clock, opts.codec)
                 .with_context(|| format!("escrever segmento {file_name}"))?;
             catalog.record_segment(
                 &format!("seg-{}-{seg_seq}-shard{shard}", opts.session_id), &opts.session_id, &rel, seg_seq,
@@ -3217,4 +3223,382 @@ fn unix_secs_to_iso(secs: u64) -> String {
     let mm = (rem % 3600) / 60;
     let ss = rem % 60;
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+// ---------------- v0.6.0: Codecs, BIDS (EEG/iEEG), NWB 2.x, Zone Map de Sessão & EXPLAIN ANALYZE ----------------
+
+/// Benchmark comparativo de codecs lossless (Delta+Zstd, DoD+Zstd, LPC2+Zstd, Delta+LZ4)
+/// sobre um arquivo EDF real, uma sessão do banco ou um sinal neural sintético de 20s @ 250Hz.
+pub fn bench_codecs_report(
+    db: &Path,
+    session_id: Option<&str>,
+    edf_file: Option<&Path>,
+) -> Result<Vec<neuralsgbd_storage::CodecBenchRow>> {
+    let samples: Vec<i16> = if let Some(edf) = edf_file {
+        let d = neuralsgbd_storage::read_edf(edf)?;
+        d.data[..d.n_samples_per_channel].to_vec()
+    } else if let Some(sid) = session_id {
+        let loaded = load_session_signal(db, sid)?;
+        loaded.data[..loaded.n_samples].to_vec()
+    } else {
+        synthetic_channel(20 * 250, 250.0, 0, 8000.0, 42)
+    };
+    Ok(neuralsgbd_storage::bench_codecs(&samples)?)
+}
+
+/// Exporta uma sessão para diretório BIDS v1.9 válido (EEG-BIDS ou iEEG-BIDS).
+pub fn export_bids(
+    db: &Path,
+    session_id: &str,
+    bids_dir: &Path,
+    modality: &str,
+) -> Result<neuralsgbd_storage::BidsExportReport> {
+    let cat = Catalog::open(db)?;
+    let sess = cat
+        .list_sessions()?
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .with_context(|| format!("sessão não encontrada: {session_id}"))?;
+    let loaded = load_session_signal(db, session_id)?;
+    let segs = cat.list_segments(Some(session_id))?;
+    let start_ts = segs.first().map(|s| s.start_device_ts_ns).unwrap_or(0);
+
+    let mut events = Vec::new();
+    for ann in cat.list_annotations(session_id)? {
+        let onset_s = ((ann.device_ts_ns - start_ts) as f64 / 1e9).max(0.0);
+        events.push((onset_s, 0.0, ann.kind, ann.payload_json));
+    }
+    for tr in cat.list_psychophysics_trials(Some(session_id))? {
+        let onset_s = ((tr.device_ts_ns - start_ts) as f64 / 1e9).max(0.0);
+        let dur_s = tr.reaction_time_ms.unwrap_or(0.0) / 1000.0;
+        events.push((onset_s, dur_s, tr.task_type, tr.stimulus_json));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let spec = neuralsgbd_storage::BidsExportSpec {
+        subject_id: sess.subject_id,
+        session_id: sess.session_id,
+        task_name: if sess.protocol.is_empty() { "rest".into() } else { sess.protocol },
+        modality: modality.to_string(),
+        sample_rate_hz: loaded.sample_rate_hz,
+        power_line_hz: 60.0,
+        channel_names: loaded.channel_names,
+        events,
+        electrodes: Vec::new(),
+    };
+    Ok(neuralsgbd_storage::write_bids_session(bids_dir, &spec, &loaded.data)?)
+}
+
+#[derive(Debug, Serialize)]
+pub struct BidsImportReport {
+    pub bids_dir: String,
+    pub runs_imported: usize,
+    pub sessions: Vec<String>,
+    pub total_events: usize,
+}
+
+/// Descobre e importa um dataset BIDS (EEG-BIDS / iEEG-BIDS): arquivos EDF/BDF + `*_events.tsv`.
+pub fn import_bids(db: &Path, bids_dir: &Path, flush_seconds: usize) -> Result<BidsImportReport> {
+    let runs = neuralsgbd_storage::discover_bids_runs(bids_dir)?;
+    if runs.is_empty() {
+        anyhow::bail!("nenhum arquivo .edf/.bdf encontrado em {}", bids_dir.display());
+    }
+    let mut sessions = Vec::new();
+    let mut total_events = 0usize;
+    for r in &runs {
+        let proto = format!("BIDS_{}_{}", r.modality.to_uppercase(), r.task_name);
+        import_edf(db, &r.data_file, &r.session_id, &r.subject_id, &proto, flush_seconds)?;
+        if let Some(ev_path) = &r.events_tsv {
+            let evs = neuralsgbd_storage::parse_bids_events_tsv(ev_path)?;
+            for (onset, _dur, kind, val) in evs {
+                let payload = if val.starts_with('{') {
+                    val
+                } else {
+                    serde_json::json!({"value": val}).to_string()
+                };
+                let _ = add_annotation(db, &r.session_id, onset, &kind, &payload, None);
+                total_events += 1;
+            }
+        }
+        sessions.push(r.session_id.clone());
+    }
+    Ok(BidsImportReport {
+        bids_dir: bids_dir.display().to_string(),
+        runs_imported: runs.len(),
+        sessions,
+        total_events,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct NwbExportReport {
+    pub session_id: String,
+    pub path: String,
+    pub nwb_version: String,
+    pub n_channels: usize,
+    pub n_samples: usize,
+    pub n_trials: usize,
+    pub n_annotations: usize,
+    pub bytes_written: usize,
+}
+
+/// Exporta uma sessão completa em estrutura compatível com **NWB 2.7** (JSON estruturado
+/// contendo `ElectricalSeries`, `subject`, `intervals/annotations`, `trials`, `units`,
+/// `phosphene_map`, `electrode_health` e `device_telemetry`; convertível para `.nwb` HDF5
+/// diretamente via `db.to_nwb()` no Python SDK).
+pub fn export_nwb_json(db: &Path, session_id: &str, out_path: &Path) -> Result<NwbExportReport> {
+    let cat = Catalog::open(db)?;
+    let sess = cat
+        .list_sessions()?
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .with_context(|| format!("sessão não encontrada: {session_id}"))?;
+    let sig = read_signal(db, session_id, None, None, None)?;
+    let anns = cat.list_annotations(session_id)?;
+    let trials = cat.list_psychophysics_trials(Some(session_id))?;
+    let units = cat.list_units(session_id)?;
+    let phosphenes = cat.list_phosphene_map(Some(&sess.rig_id))?;
+    let elec_health = cat.list_electrode_health(Some(&sess.rig_id))?;
+    let telemetry = cat.list_telemetry(Some(session_id))?;
+    let streams = cat.list_streams(Some(session_id))?;
+
+    // Organiza `ElectricalSeries.data` como matriz `[n_samples][n_channels]` (convenção NWB)
+    let nch = sig.channel_names.len();
+    let ns = sig.n_samples;
+    let mut matrix = Vec::with_capacity(ns);
+    for i in 0..ns {
+        let mut row = Vec::with_capacity(nch);
+        for c in 0..nch {
+            row.push(sig.data_uv[c * ns + i]);
+        }
+        matrix.push(row);
+    }
+
+    let nwb_doc = serde_json::json!({
+        "nwb_version": "2.7.0",
+        "identifier": format!("nsdb-{}", sess.session_id),
+        "session_id": sess.session_id,
+        "session_description": format!("Neural-SGBD session ({})", sess.protocol),
+        "session_start_time": sess.started_at,
+        "subject": {
+            "subject_id": sess.subject_id,
+        },
+        "acquisition": {
+            "ElectricalSeries": {
+                "neurodata_type": "ElectricalSeries",
+                "rate": sig.sample_rate_hz,
+                "unit": "microvolts",
+                "conversion": 1e-6,
+                "channel_names": sig.channel_names,
+                "n_samples": ns,
+                "data": matrix,
+            }
+        },
+        "intervals": {
+            "annotations": anns,
+            "trials": trials,
+        },
+        "units": units,
+        "scratch": {
+            "neuralink": {
+                "rig_id": sess.rig_id,
+                "phosphene_map": phosphenes,
+                "electrode_health": elec_health,
+                "device_telemetry": telemetry,
+                "streams": streams,
+            }
+        }
+    });
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&nwb_doc)?;
+    std::fs::write(out_path, &bytes)?;
+    Ok(NwbExportReport {
+        session_id: session_id.to_string(),
+        path: out_path.display().to_string(),
+        nwb_version: "2.7.0".into(),
+        n_channels: nch,
+        n_samples: ns,
+        n_trials: trials.len(),
+        n_annotations: anns.len(),
+        bytes_written: bytes.len(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionZoneMap {
+    pub session_id: String,
+    pub segments: usize,
+    pub total_samples: usize,
+    pub duration_s: f64,
+    pub codecs: Vec<String>,
+    pub bytes_raw: usize,
+    pub bytes_compressed: usize,
+    pub compression_ratio: f64,
+    pub total_blocks: usize,
+    pub flatline_blocks: usize,
+    pub min_rms: f64,
+    pub max_rms: f64,
+    pub max_clipping_ratio: f64,
+    pub bandpower_mean: [f64; 5],
+}
+
+/// Zone map agregado por sessão lido **exclusivamente dos cabeçalhos/footers `NIDX`**
+/// (zero blocos descomprimidos).
+pub fn session_zone_map(db: &Path, session_id: &str) -> Result<SessionZoneMap> {
+    let cat = Catalog::open(db)?;
+    let segs = cat.list_segments(Some(session_id))?;
+    if segs.is_empty() {
+        anyhow::bail!("nenhum segmento encontrado para a sessão '{session_id}'");
+    }
+    let mut total_samples = 0usize;
+    let mut rate = 1.0f64;
+    let mut bytes_raw = 0usize;
+    let mut bytes_compressed = 0usize;
+    let mut total_blocks = 0usize;
+    let mut flatline_blocks = 0usize;
+    let mut min_rms = f64::INFINITY;
+    let mut max_rms = 0.0f64;
+    let mut max_clip = 0.0f64;
+    let mut bp_sum = [0.0f64; 5];
+    let mut codecs_set = std::collections::BTreeSet::new();
+
+    for seg in &segs {
+        let r = SegmentReader::open(resolve_segment_path(db, &seg.path))?;
+        rate = r.header.sample_rate_hz.max(1.0);
+        if r.header.shard_index == 0 {
+            total_samples += r.header.n_samples_per_channel;
+        }
+        bytes_raw += seg.bytes_raw as usize;
+        bytes_compressed += seg.bytes_compressed as usize;
+        codecs_set.insert(r.header.codec.clone());
+        for b in &r.blocks {
+            total_blocks += 1;
+            if b.stats.flatline { flatline_blocks += 1; }
+            if b.stats.rms < min_rms { min_rms = b.stats.rms; }
+            if b.stats.rms > max_rms { max_rms = b.stats.rms; }
+            if b.stats.clipping_ratio > max_clip { max_clip = b.stats.clipping_ratio; }
+            for k in 0..5 {
+                bp_sum[k] += b.stats.bandpower[k];
+            }
+        }
+    }
+    let mut bp_mean = [0.0f64; 5];
+    if total_blocks > 0 {
+        for k in 0..5 {
+            bp_mean[k] = bp_sum[k] / total_blocks as f64;
+        }
+    }
+    Ok(SessionZoneMap {
+        session_id: session_id.to_string(),
+        segments: segs.len(),
+        total_samples,
+        duration_s: total_samples as f64 / rate,
+        codecs: codecs_set.into_iter().collect(),
+        bytes_raw,
+        bytes_compressed,
+        compression_ratio: bytes_raw as f64 / bytes_compressed.max(1) as f64,
+        total_blocks,
+        flatline_blocks,
+        min_rms: if min_rms.is_finite() { min_rms } else { 0.0 },
+        max_rms,
+        max_clipping_ratio: max_clip,
+        bandpower_mean: bp_mean,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExplainAnalyzeReport {
+    pub session_id: String,
+    pub segments_scanned: usize,
+    pub blocks_read: usize,
+    pub blocks_pruned: usize,
+    pub prune_ratio: f64,
+    pub bytes_compressed_read: usize,
+    pub bytes_compressed_saved: usize,
+    pub codecs: Vec<String>,
+    pub windows_produced: usize,
+    pub wall_time_ms: f64,
+    pub plan_text: String,
+}
+
+/// `EXPLAIN ANALYZE` detalhado para `SIGNAL_WINDOWS`: mede tempo real, blocos
+/// lidos vs podados por zone map, bytes economizados e codecs usados.
+pub fn explain_analyze_windows(
+    db: &Path,
+    session_id: &str,
+    opts: &QueryWindowsOpts,
+) -> Result<ExplainAnalyzeReport> {
+    let cat = Catalog::open(db)?;
+    let segs = cat.list_segments(Some(session_id))?;
+    let mut codecs_set = std::collections::BTreeSet::new();
+    let mut comp_read = 0usize;
+    let mut comp_saved = 0usize;
+    for seg in &segs {
+        let r = SegmentReader::open(resolve_segment_path(db, &seg.path))?;
+        codecs_set.insert(r.header.codec.clone());
+        let full_fast = !opts.car
+            && opts.channels.is_none()
+            && opts.start_s.is_none()
+            && opts.end_s.is_none()
+            && ((r.header.n_samples_per_channel as f64 / r.header.sample_rate_hz) - opts.duration_s).abs() < 1e-6;
+        for b in &r.blocks {
+            let keep = !b.stats.flatline && b.stats.clipping_ratio <= opts.max_clipping;
+            if full_fast || !keep {
+                comp_saved += b.comp_len;
+            } else {
+                comp_read += b.comp_len;
+            }
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let qw = query_windows_with_opts(db, session_id, opts)?;
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let total_blk = qw.explain.blocks_read + qw.explain.blocks_pruned;
+    let prune_ratio = if total_blk == 0 {
+        0.0
+    } else {
+        qw.explain.blocks_pruned as f64 / total_blk as f64
+    };
+    let codecs: Vec<String> = codecs_set.into_iter().collect();
+    let plan_text = format!(
+        "EXPLAIN ANALYZE SIGNAL_WINDOWS(session='{session_id}', duration={}s, step={}s, max_clipping={}, car={})\n\
+         ├─ SegmentScan (NIDX footer): {} segmento(s) · codecs=[{}]\n\
+         ├─ ZoneMapFilter: {} bloco(s) lido(s), {} podado(s) ({:.1}% pruning)\n\
+         ├─ IO Bytes (compressed): {} B lidos · {} B economizados\n\
+         └─ WindowDSP (realfft SIMD): {} janela(s) em {:.2} ms",
+        opts.duration_s,
+        opts.step_s,
+        opts.max_clipping,
+        opts.car,
+        qw.explain.segments,
+        codecs.join(","),
+        qw.explain.blocks_read,
+        qw.explain.blocks_pruned,
+        prune_ratio * 100.0,
+        comp_read,
+        comp_saved,
+        qw.windows.len(),
+        wall_ms
+    );
+
+    Ok(ExplainAnalyzeReport {
+        session_id: session_id.to_string(),
+        segments_scanned: qw.explain.segments,
+        blocks_read: qw.explain.blocks_read,
+        blocks_pruned: qw.explain.blocks_pruned,
+        prune_ratio,
+        bytes_compressed_read: comp_read,
+        bytes_compressed_saved: comp_saved,
+        codecs,
+        windows_produced: qw.windows.len(),
+        wall_time_ms: wall_ms,
+        plan_text,
+    })
 }

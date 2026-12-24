@@ -192,6 +192,45 @@ impl Database {
         Ok(cat.list_audit(limit, action)?)
     }
 
+    // ---------- v0.6.0: Codecs, BIDS, NWB 2.x, Zone Map de Sessão & EXPLAIN ANALYZE ----------
+
+    pub fn bench_codecs(
+        &self,
+        session_id: Option<&str>,
+        edf_file: Option<&Path>,
+    ) -> Result<Vec<neuralsgbd_storage::CodecBenchRow>> {
+        service::bench_codecs_report(&self.path, session_id, edf_file)
+    }
+
+    pub fn export_bids(
+        &self,
+        session_id: &str,
+        bids_dir: impl AsRef<Path>,
+        modality: &str,
+    ) -> Result<neuralsgbd_storage::BidsExportReport> {
+        service::export_bids(&self.path, session_id, bids_dir.as_ref(), modality)
+    }
+
+    pub fn import_bids(&self, bids_dir: impl AsRef<Path>, flush_seconds: usize) -> Result<service::BidsImportReport> {
+        service::import_bids(&self.path, bids_dir.as_ref(), flush_seconds)
+    }
+
+    pub fn export_nwb_json(&self, session_id: &str, out_path: impl AsRef<Path>) -> Result<service::NwbExportReport> {
+        service::export_nwb_json(&self.path, session_id, out_path.as_ref())
+    }
+
+    pub fn session_zone_map(&self, session_id: &str) -> Result<service::SessionZoneMap> {
+        service::session_zone_map(&self.path, session_id)
+    }
+
+    pub fn explain_analyze(
+        &self,
+        session_id: &str,
+        opts: &service::QueryWindowsOpts,
+    ) -> Result<service::ExplainAnalyzeReport> {
+        service::explain_analyze_windows(&self.path, session_id, opts)
+    }
+
     pub fn ingest_synthetic(&self, opts: &service::IngestOpts) -> Result<service::IngestReport> {
         service::ingest_synthetic(&self.path, opts)
     }
@@ -680,5 +719,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p_inc);
         let _ = std::fs::remove_dir_all(&p_unp);
         let _ = std::fs::remove_file(&archive);
+    }
+
+    #[test]
+    fn v06_codecs_bids_nwb_explain_e_zone_map() {
+        let p = tmp_db("v06_src");
+        let p_imp = tmp_db("v06_bids_imp");
+        let bids_dir = tmp_db("v06_bids_dir");
+        let nwb_path = std::env::temp_dir().join(format!("nsdb_v06_{}.nwb.json", std::process::id()));
+        let _ = std::fs::remove_file(&nwb_path);
+
+        let db = Database::open(&p).unwrap();
+        let mut o = service::IngestOpts::default();
+        o.session_id = "s-lpc".into();
+        o.subject_id = "P07".into();
+        o.protocol = "BLINDSIGHT".into();
+        o.channels = 4;
+        o.sample_rate_hz = 250;
+        o.seconds = 2;
+        o.flush_seconds = 2;
+        o.sync_wal = false;
+        o.codec = neuralsgbd_storage::BlockCodec::Auto;
+        db.ingest_synthetic(&o).unwrap();
+        db.annotate("s-lpc", 0.5, "cue_flash", r#"{"ori":45}"#, None).unwrap();
+
+        // 1) Session aggregate zone map (0 blocos descomprimidos) + EXPLAIN ANALYZE
+        let zm = db.session_zone_map("s-lpc").unwrap();
+        assert_eq!(zm.segments, 1);
+        assert_eq!(zm.codecs, vec!["auto"]);
+        assert!(zm.compression_ratio > 1.0);
+
+        let exp = db.explain_analyze("s-lpc", &service::QueryWindowsOpts::default()).unwrap();
+        assert!(exp.plan_text.contains("EXPLAIN ANALYZE"));
+        assert!(exp.windows_produced >= 1);
+
+        // 2) Codec benchmark
+        let bc = db.bench_codecs(Some("s-lpc"), None).unwrap();
+        assert_eq!(bc.len(), 4);
+
+        // 3) BIDS export + BIDS import roundtrip
+        let bids_rep = db.export_bids("s-lpc", &bids_dir, "ieeg").unwrap();
+        assert_eq!(bids_rep.modality, "ieeg");
+        assert_eq!(bids_rep.n_events, 1);
+        let db2 = Database::open(&p_imp).unwrap();
+        let imp_rep = db2.import_bids(&bids_dir, 4).unwrap();
+        assert_eq!(imp_rep.runs_imported, 1);
+        assert_eq!(imp_rep.total_events, 1);
+
+        // 4) NWB 2.7 export
+        let nwb_rep = db.export_nwb_json("s-lpc", &nwb_path).unwrap();
+        assert_eq!(nwb_rep.nwb_version, "2.7.0");
+        assert_eq!(nwb_rep.n_channels, 4);
+        assert_eq!(nwb_rep.n_annotations, 1);
+
+        let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(&p_imp);
+        let _ = std::fs::remove_dir_all(&bids_dir);
+        let _ = std::fs::remove_file(&nwb_path);
     }
 }
