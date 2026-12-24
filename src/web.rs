@@ -2,6 +2,9 @@
 //! Bind em 127.0.0.1 (uso local). API JSON consome `crate::service`,
 //! a mesma camada da CLI: zero lógica duplicada, zero mock.
 
+use crate::cluster::{
+    self, AppendEntriesReq, CatalogCommand, RaftNode, RequestVoteReq,
+};
 use crate::service;
 use neuralsgbd_catalog::{constant_time_eq, Catalog, Role};
 use neuralsgbd_storage::SegmentReader;
@@ -330,6 +333,7 @@ pub struct ServerState {
     pub require_auth: bool,
     pub static_admin_key: Option<String>,
     pub tls_enabled: bool,
+    pub raft: Option<RaftNode>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +347,8 @@ pub struct ServeOpts {
     pub api_key: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub raft_enabled: bool,
+    pub advertise_url: Option<String>,
 }
 
 /// Papel mínimo exigido por rota da API (`None` = público, ex.: HTML da UI).
@@ -552,8 +558,71 @@ fn handle(state: ServerState, mut stream: ConnStream) -> Result<()> {
                     o.insert("peers".into(), json!(peers));
                     o.insert("auth_enabled".into(), json!(auth_enabled));
                     o.insert("tls_enabled".into(), json!(state.tls_enabled));
+                    if let Some(ref raft) = state.raft {
+                        o.insert("raft".into(), serde_json::to_value(raft.status())?);
+                    }
                 }
                 Ok(v)
+            }
+            ("GET", "/api/cluster/status") => {
+                if let Some(ref raft) = state.raft {
+                    Ok(serde_json::to_value(raft.status())?)
+                } else {
+                    Ok(json!({
+                        "enabled": false,
+                        "node_id": node_id,
+                        "role": "Standalone",
+                        "peers": peers,
+                    }))
+                }
+            }
+            ("POST", "/api/internal/raft/request-vote") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó (use --raft)")?;
+                let req: RequestVoteReq = serde_json::from_str(&body).context("RequestVoteReq inválido")?;
+                Ok(serde_json::to_value(raft.handle_request_vote(&req)?)?)
+            }
+            ("POST", "/api/internal/raft/append-entries") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó (use --raft)")?;
+                let req: AppendEntriesReq = serde_json::from_str(&body).context("AppendEntriesReq inválido")?;
+                Ok(serde_json::to_value(raft.handle_append_entries(&req)?)?)
+            }
+            ("POST", "/api/internal/raft/propose") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó (use --raft)")?;
+                let cmd: CatalogCommand = serde_json::from_str(&body).context("CatalogCommand inválido")?;
+                Ok(serde_json::to_value(raft.propose(cmd)?)?)
+            }
+            ("GET", "/api/internal/raft/snapshot") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó")?;
+                let (term, commit_index, bytes) = raft.create_snapshot_bytes()?;
+                Ok(json!({"term": term, "commit_index": commit_index, "data_b64": b64_encode(&bytes)}))
+            }
+            ("POST", "/api/internal/raft/install-snapshot") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó")?;
+                let term: u64 = header_val(&head, "x-nsdb-raft-term").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let commit: u64 = header_val(&head, "x-nsdb-raft-commit").and_then(|s| s.parse().ok()).unwrap_or(0);
+                raft.install_snapshot(term, commit, &body_bytes)?;
+                Ok(json!({"ok": true, "term": term, "commit_index": commit}))
+            }
+            ("POST", "/api/internal/cluster/gossip") => {
+                let raft = state.raft.as_ref().context("Raft não habilitado neste nó")?;
+                let b: Value = serde_json::from_str(&body).context("gossip JSON inválido")?;
+                let sender_id = b["node_id"].as_str().unwrap_or("");
+                let sender_url = b["advertise_url"].as_str().unwrap_or("");
+                let sender_role = b["role"].as_str().unwrap_or("Follower");
+                let sender_term = b["term"].as_u64().unwrap_or(0);
+                let peer_urls: Vec<String> = b["peers"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let known = raft.handle_gossip(sender_id, sender_url, sender_role, sender_term, &peer_urls);
+                Ok(json!({"peers": known, "status": raft.status()}))
+            }
+            ("POST", "/api/internal/replicate-wal-chunk") => {
+                let session = header_val(&head, "x-nsdb-session").unwrap_or_default();
+                let offset: u64 = header_val(&head, "x-nsdb-offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let crc: u32 = header_val(&head, "x-nsdb-crc32").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let new_off = cluster::apply_replicated_wal_chunk(&db, &session, offset, crc, &body_bytes)?;
+                Ok(json!({"ok": true, "session_id": session, "new_offset": new_off}))
             }
             ("GET", "/api/neuralink/overview") => {
                 let cat = Catalog::open(&db)?;
@@ -799,9 +868,12 @@ fn handle(state: ServerState, mut stream: ConnStream) -> Result<()> {
     if path == "/" && method == "GET" {
         return respond(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes());
     }
-    // Registra trilha de auditoria em mutações bem-sucedidas (exceto endpoints que já auditam)
+    // Registra trilha de auditoria em mutações bem-sucedidas (exceto endpoints que já auditam e RPCs Raft de alta frequência)
     if method == "POST"
         && result.is_ok()
+        && !path.starts_with("/api/internal/raft/")
+        && path != "/api/internal/cluster/gossip"
+        && path != "/api/internal/replicate-wal-chunk"
         && !matches!(path, "/api/sql" | "/api/neuralink/stim-check" | "/api/auth/keys" | "/api/backup")
     {
         if let Ok(cat) = Catalog::open(&db) {
@@ -855,6 +927,27 @@ pub fn serve(opts: ServeOpts) -> Result<()> {
         anyhow::bail!("TLS nativo requer build com `--features tls` (ex.: cargo build --release --features tls)");
     }
 
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let adv_url = opts
+        .advertise_url
+        .clone()
+        .unwrap_or_else(|| format!("{scheme}://{}:{}", opts.host, opts.port));
+    let raft_enabled = opts.raft_enabled || !opts.peers.is_empty();
+    let raft = if raft_enabled {
+        let node = RaftNode::open(
+            opts.db.clone(),
+            opts.node_id.clone(),
+            adv_url.clone(),
+            opts.peers.clone(),
+            true,
+            opts.api_key.clone(),
+        )?;
+        node.clone().spawn_background();
+        Some(node)
+    } else {
+        None
+    };
+
     let state = ServerState {
         db: opts.db.clone(),
         node_id: opts.node_id.clone(),
@@ -862,17 +955,18 @@ pub fn serve(opts: ServeOpts) -> Result<()> {
         require_auth: opts.require_auth,
         static_admin_key: opts.api_key.clone(),
         tls_enabled,
+        raft,
     };
     let listener = TcpListener::bind((opts.host.as_str(), opts.port))
         .with_context(|| format!("bind {}:{} (porta em uso?)", opts.host, opts.port))?;
-    let scheme = if tls_enabled { "https" } else { "http" };
     let auth_mode = if opts.require_auth || opts.api_key.is_some() {
         "RBAC ativo"
     } else {
         "aberto (ou automático se houver api_keys)"
     };
+    let raft_lbl = if raft_enabled { "Raft HA ativo" } else { "standalone" };
     println!(
-        "Neural-SGBD UI → {scheme}://{}:{}/  (db: {} · nó: {} · auth: {auth_mode} · peers: {})  Ctrl+C para parar",
+        "Neural-SGBD UI → {scheme}://{}:{}/  (db: {} · nó: {} · {raft_lbl} · auth: {auth_mode} · peers: {})  Ctrl+C para parar",
         opts.host,
         opts.port,
         opts.db.display(),
@@ -1081,6 +1175,109 @@ pub fn replicate_sharded(
         }
     }
     Ok((moved, kept, failed))
+}
+
+/// Replicação incremental de WAL para peers standby (RPO ≈ 0 pré-flush):
+/// lê `<db>/wal/<session_id>.wal` a partir de `from_offset`, calcula CRC32 e
+/// envia em paralelo via `/api/internal/replicate-wal-chunk`.
+pub fn replicate_wal_incremental(
+    db: &PathBuf,
+    session_id: &str,
+    peers: &[String],
+    from_offset: u64,
+) -> Result<(usize, usize, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let wal_path = service::wal_dir(db).join(format!("{session_id}.wal"));
+    if !wal_path.exists() {
+        anyhow::bail!("WAL não encontrado: {}", wal_path.display());
+    }
+    let mut f = std::fs::File::open(&wal_path)?;
+    let total_len = f.metadata()?.len();
+    if from_offset >= total_len {
+        return Ok((0, peers.len(), total_len));
+    }
+    f.seek(SeekFrom::Start(from_offset))?;
+    let mut buf = Vec::with_capacity((total_len - from_offset) as usize);
+    f.read_to_end(&mut buf)?;
+    let mut h = crc32fast::Hasher::new();
+    h.update(&buf);
+    let crc = h.finalize();
+    let off_s = from_offset.to_string();
+    let crc_s = crc.to_string();
+    let hdrs = [
+        ("X-NSDB-Session", session_id),
+        ("X-NSDB-Offset", off_s.as_str()),
+        ("X-NSDB-Crc32", crc_s.as_str()),
+    ];
+    let acks: usize = std::thread::scope(|s| {
+        let handles: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                let b = buf.as_slice();
+                s.spawn(move || {
+                    matches!(http_post_bytes(peer, "/api/internal/replicate-wal-chunk", &hdrs, b), Ok((200, _)))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(false)).filter(|&ok| ok).count()
+    });
+    Ok((buf.len(), acks, from_offset + buf.len() as u64))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct DistributedIngestReport {
+    pub session_id: String,
+    pub total_shards: usize,
+    pub segments_local: usize,
+    pub segments_remote: usize,
+    pub segments_fallback_local: usize,
+    pub raft_committed_refs: usize,
+    pub ingest_report: service::IngestReport,
+}
+
+/// Placement distribuído direto na ingestão (docs/SCALE_DESIGN.md §2):
+/// ingere fatiado em `targets.len()` shards e envia em paralelo os shards de
+/// donos remotos direto para o nó dono (removendo cópia local após 200 OK e
+/// registrando no catálogo Raft quando `raft_nodes` for fornecido).
+pub fn ingest_distributed(
+    db: &PathBuf,
+    opts: &service::IngestOpts,
+    targets: &[Option<String>],
+    raft_nodes: &[String],
+) -> Result<DistributedIngestReport> {
+    let mut d_opts = opts.clone();
+    d_opts.shard_count = targets.len().max(1);
+    let rep = service::ingest_synthetic(db, &d_opts)?;
+    let (moved, kept, failed) = replicate_sharded(
+        db,
+        &rep.session_id,
+        &rep.subject_id,
+        &d_opts.protocol,
+        targets,
+    )?;
+    let mut raft_committed_refs = 0usize;
+    if !raft_nodes.is_empty() {
+        let cmd = CatalogCommand::CreateSession {
+            session_id: rep.session_id.clone(),
+            subject_id: rep.subject_id.clone(),
+            rig_id: format!("rig-{}ch", rep.channels),
+            protocol: d_opts.protocol.clone(),
+            sample_rate_hz: rep.sample_rate_hz as f64,
+            started_at: String::new(),
+        };
+        if cluster::propose_with_failover(raft_nodes, &cmd, None).is_ok() {
+            raft_committed_refs += 1;
+        }
+    }
+    Ok(DistributedIngestReport {
+        session_id: rep.session_id.clone(),
+        total_shards: d_opts.shard_count,
+        segments_local: kept,
+        segments_remote: moved,
+        segments_fallback_local: failed,
+        raft_committed_refs,
+        ingest_report: rep,
+    })
 }
 
 /// Consulta fan-out paralela: local + cada peer em paralelo, mescladas e deduplicadas.

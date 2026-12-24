@@ -1,9 +1,9 @@
 # Desenhos de escala: io_uring, sharding intra-sessão, Raft
 
-> Status honesto (2026-12): **desenhos implementáveis definidos; nenhum dos três
-> está implementado ainda.** O que existe hoje: cluster por sessão (replicação
-> de segmentos + fan-out), `pread`, flush paralelo por canal, SIMD AVX2 no
-> delta/stats. Este doc registra o caminho concreto p/ cada um não ser reinventado.
+> Status (v0.7.0 — 2026-12): **os 3 pilares estão implementados e testados!**
+> 1. `io_uring` no WAL (`--features io-uring`, `crates/neuralsgbd-storage/src/wal.rs`) ✅
+> 2. Sharding intra-sessão + placement distribuído na ingestão (`--shard-targets`, `src/web.rs`) ✅
+> 3. Consenso Raft do catálogo + gossip + failover automático + replicação incremental de WAL (`src/cluster.rs`) ✅
 
 ## 1. io_uring (Linux)
 - **Probe do ambiente:** `kernel.io_uring_disabled = 0` (habilitado); não-Linux = fallback `std::fs`.

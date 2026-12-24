@@ -659,22 +659,23 @@ pub fn import_segment_bytes(
     Ok(())
 }
 
-/// Mescla resultados de janelas de vários nós (fan-out), deduplicando por
-/// (segmento, instante). O fetching HTTP fica no chamador (web/CLI) para o
-/// serviço embutido não depender de rede.
+/// Mescla resultados de janelas de vários nós (fan-out):
+/// 1) deduplica réplicas idênticas por `(segment_file, start_device_ts_ns)`;
+/// 2) combina shards distintos de uma mesma janela `(segment_seq, window_index, start_device_ts_ns)`
+///    ponderando RMS e bandpower pelo nº de canais de cada shard (`docs/SCALE_DESIGN.md §2`).
 pub fn merge_cluster_windows(local: QueryWindowsResult, peer_results: &[QueryWindowsResult]) -> QueryWindowsResult {
     let mut seen_files: std::collections::HashSet<String> = local.windows.iter().map(|w| w.segment_file.clone()).collect();
     let mut seen_windows: std::collections::HashSet<(String, i64)> = local.windows.iter()
         .map(|w| (w.segment_file.clone(), w.start_device_ts_ns)).collect();
     let mut explain = local.explain.clone();
-    let mut windows = local.windows;
+    let mut deduped = local.windows;
     for peer in peer_results {
         let mut contributed = false;
         for w in &peer.windows {
             let key = (w.segment_file.clone(), w.start_device_ts_ns);
             if seen_windows.insert(key) {
                 seen_files.insert(w.segment_file.clone());
-                windows.push(w.clone());
+                deduped.push(w.clone());
                 contributed = true;
             }
         }
@@ -684,7 +685,63 @@ pub fn merge_cluster_windows(local: QueryWindowsResult, peer_results: &[QueryWin
             explain.blocks_pruned += peer.explain.blocks_pruned;
         }
     }
-    windows.sort_by_key(|w| w.start_device_ts_ns);
+
+    // Mescla shards distintos da mesma janela temporal (ex.: shard0 no nó 1 + shard1 no nó 2)
+    let mut grouped: std::collections::BTreeMap<(u64, usize, i64), Vec<WindowSummary>> =
+        std::collections::BTreeMap::new();
+    for w in deduped {
+        grouped
+            .entry((w.segment_seq, w.window_index, w.start_device_ts_ns))
+            .or_default()
+            .push(w);
+    }
+    let mut windows = Vec::with_capacity(grouped.len());
+    for (_, mut group) in grouped {
+        if group.len() == 1 {
+            windows.push(group.pop().unwrap());
+            continue;
+        }
+        group.sort_by(|a, b| a.segment_file.cmp(&b.segment_file));
+        let first = group[0].clone();
+        let mut total_ch = 0usize;
+        let mut rms_sum = 0.0f64;
+        let mut bp_sum = [0.0f64; 5];
+        let mut max_clip = 0.0f64;
+        let mut any_flat = false;
+        let mut ch_names = Vec::new();
+        for w in &group {
+            let k = w.channels_used.max(1) as f64;
+            total_ch += w.channels_used;
+            rms_sum += w.mean_rms * k;
+            for b in 0..5 {
+                bp_sum[b] += w.bandpower_mean[b] * k;
+            }
+            if w.max_clipping_ratio > max_clip {
+                max_clip = w.max_clipping_ratio;
+            }
+            any_flat |= w.any_flatline;
+            ch_names.extend(w.channel_names_used.iter().cloned());
+        }
+        let denom = total_ch.max(1) as f64;
+        let mut bp_mean = [0.0f64; 5];
+        for b in 0..5 {
+            bp_mean[b] = bp_sum[b] / denom;
+        }
+        windows.push(WindowSummary {
+            segment_file: first.segment_file,
+            segment_seq: first.segment_seq,
+            window_index: first.window_index,
+            start_sample: first.start_sample,
+            start_device_ts_ns: first.start_device_ts_ns,
+            channels_used: total_ch,
+            channel_names_used: ch_names,
+            mean_rms: rms_sum / denom,
+            max_clipping_ratio: max_clip,
+            bandpower_mean: bp_mean,
+            any_flatline: any_flat,
+        });
+    }
+    windows.sort_by_key(|w| (w.start_device_ts_ns, w.window_index));
     explain.segments = seen_files.len();
     QueryWindowsResult { windows, explain, ..local }
 }

@@ -23,7 +23,7 @@ datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "
 tls = ["dep:rustls", "dep:rustls-pemfile"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 description = "SGBD nativo para neurodados e BCI — motor HTAP multi-modal"
@@ -58,6 +58,7 @@ clap = { version = "4", features = ["derive", "env"] }
 rustyline = { version = "14", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+crc32fast.workspace = true
 anyhow.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }

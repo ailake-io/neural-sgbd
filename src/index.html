@@ -244,6 +244,13 @@
     </div>
 
     <section class="panel">
+      <h2>🌐 Cluster HA &amp; Consenso Raft</h2>
+      <p class="mono" id="clusterSummary">standalone (inicie com --raft ou --peers para HA)</p>
+      <table><thead><tr><th>Peer URL</th><th>Nó</th><th>Papel</th><th>Termo</th><th>RTT (ms)</th><th>Saúde</th></tr></thead>
+      <tbody id="tblCluster"></tbody></table>
+    </section>
+
+    <section class="panel">
       <h2>Trilha de Auditoria Clínica (audit_log — append-only imutável)</h2>
       <div style="max-height:320px;overflow:auto">
         <table><thead><tr><th>Timestamp</th><th>Ator</th><th>Papel</th><th>Ação</th><th>Recurso</th><th>Resultado</th></tr></thead>
@@ -509,10 +516,18 @@ $('btnStimCheck').onclick=async()=>{try{$('err').textContent='';
 
 // ---------- SEGURANÇA & OPERAÇÃO ----------
 async function loadSecurity(){
-  const [keys,aud]=await Promise.all([
+  const [keys,aud,cl]=await Promise.all([
     api('/api/auth/keys').catch(()=>[]),
-    api('/api/audit?limit=50').catch(()=>[])
+    api('/api/audit?limit=50').catch(()=>[]),
+    api('/api/cluster/status').catch(()=>null)
   ]);
+  if(cl&&cl.enabled){
+    $('clusterSummary').textContent=`nó ${cl.node_id} · papel ${cl.role} · termo ${cl.current_term} · líder ${cl.leader_id||'—'} · commit #${cl.commit_index}/${cl.log_len} · quorum ${cl.quorum_size}/${cl.cluster_size}`;
+    $('tblCluster').innerHTML=(cl.peers||[]).map(p=>`<tr><td class="mono">${p.url}</td><td>${p.node_id||'—'}</td><td><span class="badge">${p.role}</span></td><td>${p.term}</td><td>${fmt(p.rtt_ms,1)}</td><td>${p.alive?'<span class="badge ok">online</span>':'<span class="badge bad">offline</span>'}</td></tr>`).join('')||'<tr><td colspan="6">nó líder único (sem peers)</td></tr>';
+  }else{
+    $('clusterSummary').textContent='modo standalone (passe --raft ou --peers no `nsdb serve` para Cluster HA)';
+    $('tblCluster').innerHTML='<tr><td colspan="6">—</td></tr>';
+  }
   $('tblKeys').innerHTML=keys.map(k=>`<tr><td class="mono">${k.key_id}</td><td>${k.name}</td><td><span class="badge">${k.role}</span></td><td>${k.created_at}</td><td>${k.revoked_at?'<span class="badge bad">revogada</span>':'<span class="badge ok">ativa</span>'}</td></tr>`).join('')||'<tr><td colspan="5">nenhuma chave cadastrada (modo aberto local)</td></tr>';
   $('tblAudit').innerHTML=aud.map(a=>`<tr><td class="mono">${a.ts}</td><td class="mono">${a.actor_id}</td><td>${a.role}</td><td>${a.action}</td><td class="mono">${a.resource}</td><td><span class="badge ${a.outcome==='ok'?'ok':'bad'}">${a.outcome}</span></td></tr>`).join('')||'<tr><td colspan="6">nenhum evento auditado ainda</td></tr>';
 }

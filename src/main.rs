@@ -1,3 +1,4 @@
+mod cluster;
 mod service;
 mod web;
 
@@ -48,6 +49,10 @@ enum Cmd {
         #[arg(long)] tls_cert: Option<PathBuf>,
         /// Chave privada PEM para HTTPS/WSS nativo (requer build `--features tls`)
         #[arg(long)] tls_key: Option<PathBuf>,
+        /// Habilita consenso Raft do catálogo + gossip + failover (também ativa se --peers for informado)
+        #[arg(long)] raft: bool,
+        /// URL anunciada deste nó para outros peers Raft (ex.: http://127.0.0.1:7878)
+        #[arg(long)] advertise_url: Option<String>,
     },
     /// Ingere EEG sintético determinístico (WAL + segmentos + catálogo)
     IngestSynthetic {
@@ -67,6 +72,10 @@ enum Cmd {
         #[arg(long)] uring: bool,
         /// Codec lossless por bloco: delta-zstd | dod-zstd | lpc2-zstd | delta-lz4 | auto
         #[arg(long, default_value = "delta-zstd")] codec: String,
+        /// Placement distribuído direto na ingestão: donos por shard separados por vírgula ('local' ou URL, ex.: local,http://127.0.0.1:7879)
+        #[arg(long, default_value = "")] shard_targets: String,
+        /// Nós Raft para commitar metadados da sessão distribuída com failover (http://n1,http://n2,...)
+        #[arg(long, default_value = "")] raft_nodes: String,
     },
     /// Importa EDF/EDF+ (ex.: PhysioNet eegmmidb) para WAL+segmentos+catálogo
     ImportEdf {
@@ -426,6 +435,34 @@ enum Cmd {
         #[arg(long, default_value_t = 0.01)] max_clipping: f64,
         #[arg(long)] car: bool,
     },
+    /// Operações de Cluster HA (Raft status, proposta com failover automático, replicação de WAL)
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Consulta status Raft/gossip de um nó (`GET /api/cluster/status`)
+    Status {
+        #[arg(long, default_value = "http://127.0.0.1:7878")] node: String,
+    },
+    /// Propõe um CatalogCommand JSON com failover automático entre nós Raft
+    Propose {
+        /// Lista de nós candidatos separados por vírgula (http://n1,http://n2,http://n3)
+        #[arg(long)] nodes: String,
+        /// JSON do CatalogCommand (ex.: {"op":"upsert_subject","subject_id":"S09","label":"P9","protocol":"N1"})
+        #[arg(long)] cmd_json: String,
+        /// Chave de API opcional se RBAC estiver ativo
+        #[arg(long, env = "NSDB_API_KEY")] api_key: Option<String>,
+    },
+    /// Replica fatia incremental do WAL local de uma sessão para peers standby (CRC32 + offset)
+    ReplicateWal {
+        #[arg(long)] session: String,
+        #[arg(long)] peers: String,
+        #[arg(long, default_value_t = 0)] from_offset: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -655,7 +692,7 @@ fn main() -> Result<()> {
             println!("Banco inicializado em {}", db.display());
             println!("  UI visual:  nsdb --db {} serve", db.display());
         }
-        Cmd::Serve { host, port, node_id, peers, require_auth, api_key, tls_cert, tls_key } => {
+        Cmd::Serve { host, port, node_id, peers, require_auth, api_key, tls_cert, tls_key, raft, advertise_url } => {
             let peers: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
             web::serve(web::ServeOpts {
                 db,
@@ -667,12 +704,14 @@ fn main() -> Result<()> {
                 api_key,
                 tls_cert,
                 tls_key,
+                raft_enabled: raft,
+                advertise_url,
             })?;
         }
         Cmd::Shell => {
             run_shell(&db)?;
         }
-        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers, shards, uring, codec } => {
+        Cmd::IngestSynthetic { session, subject, protocol, channels, rate, seconds, flush_seconds, seed, peers, shards, uring, codec, shard_targets, raft_nodes } => {
             let block_codec = neuralsgbd_storage::BlockCodec::parse(&codec)
                 .with_context(|| format!("codec inválido '{codec}' (use delta-zstd|dod-zstd|lpc2-zstd|delta-lz4|auto)"))?;
             let opts = service::IngestOpts {
@@ -682,15 +721,32 @@ fn main() -> Result<()> {
                 seed, sync_wal: true, wal_sync_every_frames: 1, shard_count: shards, io_uring: uring,
                 amplitude: 8000.0, codec: block_codec,
             };
-            let report = service::ingest_synthetic(&db, &opts)?;
-            print_json(&report);
-            let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
-            if !peer_list.is_empty() {
-                let n = web::replicate_segments(&db, &report.session_id, &report.subject_id, &opts.protocol, &peer_list)?;
-                eprintln!("cluster: {n} cópia(s) de segmento replicadas para peers");
+            if !shard_targets.trim().is_empty() {
+                let targets: Vec<Option<String>> = shard_targets
+                    .split(',')
+                    .map(|t| {
+                        let t = t.trim();
+                        if t.is_empty() || t == "local" { None } else { Some(t.to_string()) }
+                    })
+                    .collect();
+                let rnodes: Vec<String> = raft_nodes
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                let dist = web::ingest_distributed(&db, &opts, &targets, &rnodes)?;
+                print_json(&dist);
+            } else {
+                let report = service::ingest_synthetic(&db, &opts)?;
+                print_json(&report);
+                let peer_list: Vec<String> = peers.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).collect();
+                if !peer_list.is_empty() {
+                    let n = web::replicate_segments(&db, &report.session_id, &report.subject_id, &opts.protocol, &peer_list)?;
+                    eprintln!("cluster: {n} cópia(s) de segmento replicadas para peers");
+                }
+                eprintln!("WAL durável + {} segmento(s) imutáveis. UI: nsdb --db {} serve",
+                    report.segments.len(), db.display());
             }
-            eprintln!("WAL durável + {} segmento(s) imutáveis. UI: nsdb --db {} serve",
-                report.segments.len(), db.display());
         }
         Cmd::ImportEdf { file, session, subject, protocol, flush_seconds, peers } => {
             let report = service::import_edf(&db, &file, &session, &subject, &protocol, flush_seconds)?;
@@ -1377,6 +1433,49 @@ fn main() -> Result<()> {
                 println!("{}", rep.plan_text);
             }
         }
+        Cmd::Cluster { action } => match action {
+            ClusterCmd::Status { node } => {
+                let (st, body) = web::http_request(&node, "GET", "/api/cluster/status", None)?;
+                if st != 200 {
+                    anyhow::bail!("nó {node} retornou HTTP {st}: {body}");
+                }
+                let val: serde_json::Value = serde_json::from_str(&body).context("JSON inválido")?;
+                print_json(&val);
+            }
+            ClusterCmd::Propose { nodes, cmd_json, api_key } => {
+                let node_list: Vec<String> = nodes
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                let cmd: cluster::CatalogCommand = serde_json::from_str(&cmd_json)
+                    .context("cmd_json inválido para CatalogCommand")?;
+                let resp = cluster::propose_with_failover(&node_list, &cmd, api_key.as_deref())?;
+                print_json(&resp);
+            }
+            ClusterCmd::ReplicateWal { session, peers, from_offset } => {
+                let peer_list: Vec<String> = peers
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                let (bytes, acks, new_off) = web::replicate_wal_incremental(&db, &session, &peer_list, from_offset)?;
+                if format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "session_id": session,
+                        "bytes_sent": bytes,
+                        "peers_acked": acks,
+                        "peers_total": peer_list.len(),
+                        "new_offset": new_off,
+                    }));
+                } else {
+                    println!(
+                        "WAL '{}' replicado: {} bytes (offset {} → {}) · acks {}/{}",
+                        session, bytes, from_offset, new_off, acks, peer_list.len()
+                    );
+                }
+            }
+        },
     }
     Ok(())
 }

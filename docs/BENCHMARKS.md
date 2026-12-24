@@ -43,3 +43,21 @@ Binário release stripped atual: **6.6 MB** (inclui `realfft`, `rustyline`, SQLi
 
 Trabalhos diferem (nsdb faz FFT+bands por janela em todos os canais; DuckDB/PG/TimescaleDB só RMS agregado) —
 leitura: referência de ordem de grandeza e corretude (RMS confere).
+
+## Codecs Lossless & vs Zarr v2 (`v0.6.0`, `scripts/bench_compare_zarr.py`)
+
+Dataset sintético **64 canais × 1000 Hz × 20 s** (2.56 MB cru `i16`, segmentos de 4 s):
+
+| Engine / Codec | Disco (KB) | Razão | Janela 4 s (zone map) | Janela 1 s (FFT) |
+|---|---:|---:|---:|---:|
+| `nsdb` (`delta-zstd`) | 2140.7 | 1.17× | **5.5 ms** | 13.6 ms |
+| `nsdb` (`dod-zstd`, 2ª ordem) | 1916.5 | 1.30× | **5.6 ms** | 14.2 ms |
+| `nsdb` (`lpc2-zstd`, Levinson-Durbin Q12) | 1953.6 | 1.28× | **6.4 ms** | 14.8 ms |
+| `nsdb` (`delta-lz4`, pure-Rust `lz4_flex`) | 2554.5 | 0.98× | **5.3 ms** | **11.5 ms** |
+| `nsdb` (`auto`, melhor codec por canal) | **1904.8** | **1.31×** | **5.4 ms** | 13.2 ms |
+| `zarr-v2` (`zlib-3`, leitura crua sem DSP) | 1559.3 | 1.60× | 13.6 ms | 13.6 ms |
+
+Micro-benchmark por canal (`nsdb bench-codecs`, 40 KB cru):
+- `dod-zstd`: **1.35×**, **444.9 MB/s** encode / **404.2 MB/s** decode (2× mais rápido e menor que `delta-zstd`)
+- `delta-lz4`: **2 816 MB/s** encode / **2 943 MB/s** decode (hot-path / baixa latência)
+- `lpc2-zstd`: **1.26×**, **280.0 MB/s** encode / **308.6 MB/s** decode (preditor adaptativo para PSD 1/f)
