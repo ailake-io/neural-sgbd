@@ -3,7 +3,7 @@
 //! intercalados e canal `EDF Annotations` (TALs) separado.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -313,4 +313,93 @@ mod tests {
         assert_eq!(d.annotations.len(), 2);
         assert_eq!(d.annotations[1].1, "T1");
     }
+
+    #[test]
+    fn write_edf_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("nsdb_edf_rt_{}.edf", std::process::id()));
+        let chs = vec!["Cz".to_string(), "Pz".to_string()];
+        let mut data = vec![0i16; 2 * 500];
+        for i in 0..500 {
+            data[i] = (i as i16) - 250;
+            data[500 + i] = ((i as i16) % 40) * 10;
+        }
+        write_edf(&dir, "S01", "MI_TEST", &chs, 250.0, &data).unwrap();
+        let back = read_edf(&dir).unwrap();
+        assert_eq!(back.channel_names, chs);
+        assert_eq!(back.sample_rate_hz, 250.0);
+        assert_eq!(back.n_samples_per_channel, 500);
+        assert_eq!(&back.data[..10], &data[..10]);
+        let _ = std::fs::remove_file(&dir);
+    }
+}
+
+/// Grava um sinal channel-major (`n_channels × n_samples`) em formato EDF padrão
+/// (compatível com MNE-Python, EEGLAB, BIDS-Validator e `read_edf`).
+pub fn write_edf(
+    path: impl AsRef<Path>,
+    patient_id: &str,
+    recording_id: &str,
+    channel_names: &[String],
+    sample_rate_hz: f64,
+    data: &[i16],
+) -> io::Result<()> {
+    let nch = channel_names.len();
+    if nch == 0 {
+        return Err(invalid("write_edf: nenhum canal"));
+    }
+    let total_per_ch = data.len() / nch;
+    if total_per_ch == 0 {
+        return Err(invalid("write_edf: nenhuma amostra"));
+    }
+    let spr = (sample_rate_hz.round() as usize).max(1);
+    let n_records = (total_per_ch + spr - 1) / spr;
+    let record_duration_s = spr as f64 / sample_rate_hz.max(1e-6);
+
+    let mut h = Vec::with_capacity(256 + 256 * nch);
+    let put = |s: &str, w: usize, buf: &mut Vec<u8>| {
+        let mut v = s.as_bytes().to_vec();
+        if v.len() > w { v.truncate(w); }
+        v.resize(w, b' ');
+        buf.extend_from_slice(&v);
+    };
+    put("0", 8, &mut h);
+    put(patient_id, 80, &mut h);
+    put(recording_id, 80, &mut h);
+    put("01.01.2600.00.00", 16, &mut h);
+    put(&(256 + 256 * nch).to_string(), 8, &mut h);
+    put("", 44, &mut h);
+    put(&n_records.to_string(), 8, &mut h);
+    put(&format!("{record_duration_s:.6}"), 8, &mut h);
+    put(&nch.to_string(), 4, &mut h);
+
+    for name in channel_names { put(name, 16, &mut h); }
+    for _ in 0..nch { put("Neural-SGBD", 80, &mut h); }
+    for _ in 0..nch { put("uV", 8, &mut h); }
+    for _ in 0..nch { put("-32768", 8, &mut h); }
+    for _ in 0..nch { put("32767", 8, &mut h); }
+    for _ in 0..nch { put("-32768", 8, &mut h); }
+    for _ in 0..nch { put("32767", 8, &mut h); }
+    for _ in 0..nch { put("", 80, &mut h); }
+    for _ in 0..nch { put(&spr.to_string(), 8, &mut h); }
+    for _ in 0..nch { put("", 32, &mut h); }
+
+    if let Some(parent) = path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut f = File::create(path.as_ref())?;
+    f.write_all(&h)?;
+    for rec in 0..n_records {
+        for c in 0..nch {
+            let base = c * total_per_ch;
+            for k in 0..spr {
+                let idx = rec * spr + k;
+                let v = if idx < total_per_ch { data[base + idx] } else { 0 };
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+    }
+    f.sync_all()?;
+    Ok(())
 }

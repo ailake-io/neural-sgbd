@@ -579,6 +579,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "mach2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -621,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -638,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-catalog"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -648,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-connectors"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "neuralsgbd-core",
  "neuralsgbd-dsp",
@@ -656,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -664,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-dsp"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "neuralsgbd-core",
  "realfft",
@@ -672,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-python"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "neuralsgbd",
  "neuralsgbd-core",
@@ -684,10 +693,11 @@ dependencies = [
 
 [[package]]
 name = "neuralsgbd-storage"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "hnsw_rs",
+ "lz4_flex",
  "neuralsgbd-core",
  "neuralsgbd-dsp",
  "serde",
@@ -1217,6 +1227,12 @@ dependencies = [
  "num-integer",
  "strength_reduce",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "unicode-ident"

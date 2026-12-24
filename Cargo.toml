@@ -23,7 +23,7 @@ datafusion = ["dep:neuralsgbd-datafusion", "neuralsgbd-datafusion/datafusion", "
 tls = ["dep:rustls", "dep:rustls-pemfile"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 description = "SGBD nativo para neurodados e BCI — motor HTAP multi-modal"
