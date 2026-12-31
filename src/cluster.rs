@@ -407,7 +407,7 @@ struct RaftInner {
 impl RaftInner {
     fn save_state(&self) -> Result<()> {
         let tmp = self.state_path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(&self.persisted)?;
+        let bytes = serde_json::to_vec(&self.persisted)?;
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &self.state_path)?;
         Ok(())

@@ -184,6 +184,7 @@ impl NssReader {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic)?;
         if &magic != NSS_MAGIC {
@@ -192,6 +193,9 @@ impl NssReader {
         let mut lb = [0u8; 4];
         file.read_exact(&mut lb)?;
         let hlen = u32::from_le_bytes(lb) as usize;
+        if hlen as u64 > file_len.saturating_sub(8) || hlen > 32 * 1024 * 1024 {
+            return Err(invalid(format!("tamanho de header NSS1 inválido: {hlen}")));
+        }
         let mut hb = vec![0u8; hlen];
         file.read_exact(&mut hb)?;
         let header: NssHeader = serde_json::from_slice(&hb).map_err(|e| invalid(format!("header nss: {e}")))?;
@@ -202,6 +206,12 @@ impl NssReader {
     pub fn read_frames(&self) -> io::Result<Vec<StimFrame>> {
         use std::io::Seek;
         let mut file = File::open(&self.path)?;
+        let file_len = file.metadata()?.len();
+        if self.payload_offset.saturating_add(self.header.comp_len as u64) > file_len
+            || self.header.raw_len > 512 * 1024 * 1024
+        {
+            return Err(invalid("tamanho/offset de payload NSS1 inválido"));
+        }
         file.seek(io::SeekFrom::Start(self.payload_offset))?;
         let mut comp = vec![0u8; self.header.comp_len];
         file.read_exact(&mut comp)?;

@@ -388,18 +388,39 @@ pub fn write_edf(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut f = File::create(path.as_ref())?;
+    let file = File::create(path.as_ref())?;
+    let mut f = std::io::BufWriter::with_capacity(256 * 1024, file);
     f.write_all(&h)?;
+    let mut rec_buf = vec![0u8; spr * 2];
     for rec in 0..n_records {
+        let rec_start = rec * spr;
+        let valid = total_per_ch.saturating_sub(rec_start).min(spr);
         for c in 0..nch {
-            let base = c * total_per_ch;
-            for k in 0..spr {
-                let idx = rec * spr + k;
-                let v = if idx < total_per_ch { data[base + idx] } else { 0 };
-                f.write_all(&v.to_le_bytes())?;
+            let base = c * total_per_ch + rec_start;
+            #[cfg(target_endian = "little")]
+            {
+                if valid > 0 {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(data.as_ptr().add(base) as *const u8, valid * 2)
+                    };
+                    rec_buf[..valid * 2].copy_from_slice(src);
+                }
             }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for k in 0..valid {
+                    rec_buf[k * 2..k * 2 + 2].copy_from_slice(&data[base + k].to_le_bytes());
+                }
+            }
+            if valid < spr {
+                rec_buf[valid * 2..].fill(0);
+            }
+            f.write_all(&rec_buf)?;
         }
     }
-    f.sync_all()?;
+    f.flush()?;
+    f.into_inner()
+        .map_err(|e| e.into_error())?
+        .sync_all()?;
     Ok(())
 }

@@ -360,6 +360,7 @@ fn required_role_for(method: &str, path: &str) -> Option<Role> {
         || path.starts_with("/api/audit")
         || path.starts_with("/api/auth/")
         || path == "/api/backup"
+        || path == "/api/backup-tables"
         || path == "/api/compact"
     {
         return Some(Role::Admin);
@@ -711,6 +712,26 @@ fn handle(state: ServerState, mut stream: ConnStream) -> Result<()> {
                 let _ = cat.append_audit(&actor.actor_id, actor.role.as_str(), "ops.backup", &out_str, "ok", &json!({"files": rep.files, "bytes_archive": rep.bytes_archive}).to_string());
                 Ok(serde_json::to_value(rep)?)
             }
+            ("POST", "/api/backup-tables") => {
+                let b: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                let fmt_str = b["format"].as_str().unwrap_or("parquet");
+                let fmt = service::LakehouseFormat::parse(fmt_str)?;
+                let include_windows = b["include_windows"].as_bool().unwrap_or(false);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let out_str = b["to"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| db.join(format!("backup-{}-{ts}", fmt.as_str())).display().to_string());
+                let tables_filter: Option<Vec<String>> = b["tables"].as_array().map(|arr| {
+                    arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
+                });
+                let rep = service::backup_tables(&db, std::path::Path::new(&out_str), fmt, tables_filter.as_deref(), include_windows)?;
+                Ok(serde_json::to_value(rep)?)
+            }
             ("GET", "/api/internal/segment-file") => {
                 let session = q(&params, "session", "");
                 let seq: u64 = q(&params, "seq", "0").parse().unwrap_or(0);
@@ -905,7 +926,11 @@ fn build_tls_config(cert_path: &std::path::Path, key_path: &std::path::Path) -> 
     let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
         .context("ler chave privada PEM")?
         .context("nenhuma chave privada encontrada no PEM")?;
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+        .with_safe_default_protocol_versions()
+        .context("configurar versões TLS")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("configurar rustls ServerConfig")?;
@@ -1147,9 +1172,12 @@ pub fn replicate_sharded(
             }
         };
         let target: Option<&String> = targets.get(shard).and_then(|t| t.as_ref());
-        let Some(peer) = target else {
-            kept += 1;
-            continue;
+        let peer = match target {
+            Some(p) => p,
+            None => {
+                kept += 1;
+                continue;
+            }
         };
         let bytes = std::fs::read(service::resolve_segment_path(db, &seg.path))?;
         let hdrs = [

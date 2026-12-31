@@ -1,0 +1,58 @@
+name: publish
+
+# Publicação oficial em PyPI (Trusted Publisher OIDC) e crates.io (via secret CARGO_REGISTRY_TOKEN).
+# Acionamento manual controlado na aba Actions → "publish" → Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release a publicar (ex.: v1.0.0)"
+        required: true
+        default: "v1.0.0"
+      publish_pypi:
+        description: "Publicar wheels da Release no PyPI"
+        type: boolean
+        default: true
+      publish_crates:
+        description: "Publicar workspace no crates.io (requer secret CARGO_REGISTRY_TOKEN)"
+        type: boolean
+        default: false
+
+jobs:
+  pypi:
+    if: ${{ inputs.publish_pypi }}
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Baixar wheels da GitHub Release (${{ inputs.tag }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ inputs.tag }}" --pattern "*.whl" --dir dist --repo "${{ github.repository }}"
+          ls -lh dist/
+      - name: Publicar no PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  crates-io:
+    if: ${{ inputs.publish_crates }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publicar crates na ordem de dependência
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for pkg in neuralsgbd-core neuralsgbd-dsp neuralsgbd-storage neuralsgbd-catalog neuralsgbd-connectors neuralsgbd-datafusion neuralsgbd; do
+            cargo publish -p "$pkg" --locked || true
+            sleep 15
+          done

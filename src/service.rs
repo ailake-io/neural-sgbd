@@ -1505,23 +1505,69 @@ fn query_segment_windows(
                 break;
             }
         }
-        let mut rms_sum = 0.0;
-        let mut bp_sum = [0.0; 5];
-        let mut max_clip = 0.0f64;
-        let mut any_flat = false;
-        for &c in &selected_idxs {
-            let st = if let Some(ref car_data) = car_buf {
-                let slice = &car_data[c * nsamp + *start..c * nsamp + *start + dur];
-                window_channel_stats_f32(slice, rate)
-            } else {
-                window_channel_stats(&chunk.channel(c)[*start..*start + dur], rate)
-            };
-            rms_sum += st.rms;
-            max_clip = max_clip.max(st.clipping_ratio);
-            any_flat |= st.flatline;
-            for b in 0..5 { bp_sum[b] += st.bandpower[b]; }
-        }
-        let nch = selected_idxs.len() as f64;
+        let n_sel = selected_idxs.len();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(n_sel.max(1));
+        let (rms_sum, bp_sum, max_clip, any_flat) = if workers > 1 && n_sel >= 32 {
+            let per = (n_sel + workers - 1) / workers;
+            let car_ref = car_buf.as_deref();
+            let chunk_ref = &chunk;
+            let s0 = *start;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for slice_idxs in selected_idxs.chunks(per) {
+                    handles.push(scope.spawn(move || {
+                        let mut r_sum = 0.0f64;
+                        let mut b_sum = [0.0f64; 5];
+                        let mut m_clip = 0.0f64;
+                        let mut flat = false;
+                        for &c in slice_idxs {
+                            let st = if let Some(car_data) = car_ref {
+                                window_channel_stats_f32(&car_data[c * nsamp + s0..c * nsamp + s0 + dur], rate)
+                            } else {
+                                window_channel_stats(&chunk_ref.channel(c)[s0..s0 + dur], rate)
+                            };
+                            r_sum += st.rms;
+                            m_clip = m_clip.max(st.clipping_ratio);
+                            flat |= st.flatline;
+                            for b in 0..5 { b_sum[b] += st.bandpower[b]; }
+                        }
+                        (r_sum, b_sum, m_clip, flat)
+                    }));
+                }
+                let (mut r_tot, mut b_tot, mut m_tot, mut f_tot) = (0.0f64, [0.0f64; 5], 0.0f64, false);
+                for h in handles {
+                    if let Ok((r, b, m, f)) = h.join() {
+                        r_tot += r;
+                        for i in 0..5 { b_tot[i] += b[i]; }
+                        m_tot = m_tot.max(m);
+                        f_tot |= f;
+                    }
+                }
+                (r_tot, b_tot, m_tot, f_tot)
+            })
+        } else {
+            let mut rms_sum = 0.0;
+            let mut bp_sum = [0.0; 5];
+            let mut max_clip = 0.0f64;
+            let mut any_flat = false;
+            for &c in &selected_idxs {
+                let st = if let Some(ref car_data) = car_buf {
+                    let slice = &car_data[c * nsamp + *start..c * nsamp + *start + dur];
+                    window_channel_stats_f32(slice, rate)
+                } else {
+                    window_channel_stats(&chunk.channel(c)[*start..*start + dur], rate)
+                };
+                rms_sum += st.rms;
+                max_clip = max_clip.max(st.clipping_ratio);
+                any_flat |= st.flatline;
+                for b in 0..5 { bp_sum[b] += st.bandpower[b]; }
+            }
+            (rms_sum, bp_sum, max_clip, any_flat)
+        };
+        let nch = n_sel as f64;
         windows.push(WindowSummary {
             segment_file: seg.file_name.clone(),
             segment_seq: seg.seq as u64,
@@ -2915,20 +2961,14 @@ pub struct CrossSubjectHit {
     pub distance: f32,
 }
 
-/// Constrói (e persiste em `<db>/indices/windows_hnsw.json`) o índice HNSW
-/// cross-subject sobre todas as sessões do banco e retorna os `k` vizinhos
-/// espectrais mais próximos à janela de referência.
-pub fn similar_cross_subject(
+fn rebuild_hnsw_index(
     db: &Path,
-    ref_session: &str,
-    ref_segment_seq: u64,
-    ref_window_index: usize,
-    k: usize,
-) -> Result<Vec<CrossSubjectHit>> {
-    let catalog = Catalog::open(db)?;
-    let sessions = catalog.list_sessions()?;
+    sessions: &[SessionRow],
+    fingerprint: &str,
+    idx_path: &Path,
+) -> Result<neuralsgbd_storage::PersistedWindowIndex> {
     let mut entries = Vec::new();
-    for s in &sessions {
+    for s in sessions {
         let qw = query_windows(db, &s.session_id, 1.0, 1.0, 0.01)?;
         for w in qw.windows {
             entries.push(neuralsgbd_storage::PersistedWindowEntry {
@@ -2942,9 +2982,41 @@ pub fn similar_cross_subject(
             });
         }
     }
+    let persisted = neuralsgbd_storage::PersistedWindowIndex {
+        fingerprint: fingerprint.to_string(),
+        entries,
+    };
+    persisted.save(idx_path)?;
+    Ok(persisted)
+}
+
+/// Constrói (ou reutiliza do cache em `<db>/indices/windows_hnsw.json` quando o
+/// fingerprint do catálogo não mudou) o índice HNSW cross-subject sobre todas as
+/// sessões do banco e retorna os `k` vizinhos espectrais mais próximos.
+pub fn similar_cross_subject(
+    db: &Path,
+    ref_session: &str,
+    ref_segment_seq: u64,
+    ref_window_index: usize,
+    k: usize,
+) -> Result<Vec<CrossSubjectHit>> {
+    let catalog = Catalog::open(db)?;
+    let sessions = catalog.list_sessions()?;
+    let all_segs = catalog.list_segments(None)?;
+    let total_bytes: i64 = all_segs.iter().map(|s| s.bytes_compressed).sum();
+    let fingerprint = format!("{}:{}:{total_bytes}", sessions.len(), all_segs.len());
     let idx_path = db.join("indices").join("windows_hnsw.json");
-    let persisted = neuralsgbd_storage::PersistedWindowIndex { entries };
-    persisted.save(&idx_path)?;
+
+    // Cache hit instantâneo: reutiliza índice persistido se o catálogo não mudou!
+    let persisted = if let Ok(cached) = neuralsgbd_storage::PersistedWindowIndex::load(&idx_path) {
+        if cached.fingerprint == fingerprint && !cached.entries.is_empty() {
+            cached
+        } else {
+            rebuild_hnsw_index(db, &sessions, &fingerprint, &idx_path)?
+        }
+    } else {
+        rebuild_hnsw_index(db, &sessions, &fingerprint, &idx_path)?
+    };
 
     let ref_entry = persisted
         .entries
@@ -3658,4 +3730,230 @@ pub fn explain_analyze_windows(
         wall_time_ms: wall_ms,
         plan_text,
     })
+}
+
+// ---------------- v1.0.0: Backup de Tabelas em Parquet e Apache Iceberg v2 ----------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LakehouseFormat {
+    Parquet,
+    Iceberg,
+}
+
+impl LakehouseFormat {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "parquet" | "pq" => Ok(LakehouseFormat::Parquet),
+            "iceberg" | "iceberg-v2" => Ok(LakehouseFormat::Iceberg),
+            other => anyhow::bail!("formato lakehouse inválido '{other}' (use parquet | iceberg)"),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LakehouseFormat::Parquet => "parquet",
+            LakehouseFormat::Iceberg => "iceberg",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LakehouseBackupReport {
+    pub format: String,
+    pub dest: String,
+    pub tables_exported: usize,
+    pub total_rows: usize,
+    pub total_bytes: u64,
+    pub tables: Vec<neuralsgbd_storage::LakehouseTableReport>,
+}
+
+fn catalog_table_to_lakehouse(
+    name: &str,
+    cols: &[(String, String)],
+    rows: &[Vec<neuralsgbd_catalog::CatalogCell>],
+) -> neuralsgbd_storage::TableData {
+    use neuralsgbd_catalog::CatalogCell;
+    use neuralsgbd_storage::TableColumn;
+    let mut columns = Vec::with_capacity(cols.len());
+    for (ci, (cname, ctype)) in cols.iter().enumerate() {
+        let up = ctype.to_ascii_uppercase();
+        if up.contains("INT") {
+            let values = rows
+                .iter()
+                .map(|r| match &r[ci] {
+                    CatalogCell::Int(v) => Some(*v),
+                    CatalogCell::Float(v) => Some(*v as i64),
+                    CatalogCell::Text(s) => s.parse().ok(),
+                    CatalogCell::Null => None,
+                })
+                .collect();
+            columns.push(TableColumn::Int64 { name: cname.clone(), values });
+        } else if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") {
+            let values = rows
+                .iter()
+                .map(|r| match &r[ci] {
+                    CatalogCell::Float(v) => Some(*v),
+                    CatalogCell::Int(v) => Some(*v as f64),
+                    CatalogCell::Text(s) => s.parse().ok(),
+                    CatalogCell::Null => None,
+                })
+                .collect();
+            columns.push(TableColumn::Float64 { name: cname.clone(), values });
+        } else {
+            let values = rows
+                .iter()
+                .map(|r| match &r[ci] {
+                    CatalogCell::Text(s) => Some(s.clone()),
+                    CatalogCell::Int(v) => Some(v.to_string()),
+                    CatalogCell::Float(v) => Some(v.to_string()),
+                    CatalogCell::Null => None,
+                })
+                .collect();
+            columns.push(TableColumn::Utf8 { name: cname.clone(), values });
+        }
+    }
+    neuralsgbd_storage::TableData {
+        name: name.to_string(),
+        columns,
+    }
+}
+
+fn build_signal_windows_table(db: &Path) -> Result<neuralsgbd_storage::TableData> {
+    use neuralsgbd_storage::TableColumn;
+    let cat = Catalog::open(db)?;
+    let sessions = cat.list_sessions()?;
+    let mut session_id = Vec::new();
+    let mut subject_id = Vec::new();
+    let mut segment_seq = Vec::new();
+    let mut window_index = Vec::new();
+    let mut start_device_ts_ns = Vec::new();
+    let mut channels_used = Vec::new();
+    let mut mean_rms = Vec::new();
+    let mut max_clipping_ratio = Vec::new();
+    let mut bp_delta = Vec::new();
+    let mut bp_theta = Vec::new();
+    let mut bp_alpha = Vec::new();
+    let mut bp_beta = Vec::new();
+    let mut bp_gamma = Vec::new();
+
+    for s in &sessions {
+        if let Ok(qw) = query_windows(db, &s.session_id, 1.0, 1.0, 1.0) {
+            for w in qw.windows {
+                session_id.push(Some(s.session_id.clone()));
+                subject_id.push(Some(s.subject_id.clone()));
+                segment_seq.push(Some(w.segment_seq as i64));
+                window_index.push(Some(w.window_index as i64));
+                start_device_ts_ns.push(Some(w.start_device_ts_ns));
+                channels_used.push(Some(w.channels_used as i64));
+                mean_rms.push(Some(w.mean_rms));
+                max_clipping_ratio.push(Some(w.max_clipping_ratio));
+                bp_delta.push(Some(w.bandpower_mean[0]));
+                bp_theta.push(Some(w.bandpower_mean[1]));
+                bp_alpha.push(Some(w.bandpower_mean[2]));
+                bp_beta.push(Some(w.bandpower_mean[3]));
+                bp_gamma.push(Some(w.bandpower_mean[4]));
+            }
+        }
+    }
+
+    Ok(neuralsgbd_storage::TableData {
+        name: "signal_windows".into(),
+        columns: vec![
+            TableColumn::Utf8 { name: "session_id".into(), values: session_id },
+            TableColumn::Utf8 { name: "subject_id".into(), values: subject_id },
+            TableColumn::Int64 { name: "segment_seq".into(), values: segment_seq },
+            TableColumn::Int64 { name: "window_index".into(), values: window_index },
+            TableColumn::Int64 { name: "start_device_ts_ns".into(), values: start_device_ts_ns },
+            TableColumn::Int64 { name: "channels_used".into(), values: channels_used },
+            TableColumn::Float64 { name: "mean_rms".into(), values: mean_rms },
+            TableColumn::Float64 { name: "max_clipping_ratio".into(), values: max_clipping_ratio },
+            TableColumn::Float64 { name: "bandpower_delta".into(), values: bp_delta },
+            TableColumn::Float64 { name: "bandpower_theta".into(), values: bp_theta },
+            TableColumn::Float64 { name: "bandpower_alpha".into(), values: bp_alpha },
+            TableColumn::Float64 { name: "bandpower_beta".into(), values: bp_beta },
+            TableColumn::Float64 { name: "bandpower_gamma".into(), values: bp_gamma },
+        ],
+    })
+}
+
+/// Exporta/faz backup das tabelas do catálogo (e opcionalmente `signal_windows`)
+/// em **Apache Parquet (ZSTD)** ou **Apache Iceberg v2** (warehouse com snapshots
+/// incrementais `v1 → v2 → ...`, manifestos Avro OCF e `version-hint.text`).
+pub fn backup_tables(
+    db: &Path,
+    dest: &Path,
+    format: LakehouseFormat,
+    tables_filter: Option<&[String]>,
+    include_windows: bool,
+) -> Result<LakehouseBackupReport> {
+    std::fs::create_dir_all(dest).context("criar diretório de backup lakehouse")?;
+    let cat = Catalog::open(db)?;
+    let selected: Vec<&str> = match tables_filter {
+        Some(list) if !list.is_empty() => neuralsgbd_catalog::EXPORTABLE_TABLES
+            .iter()
+            .copied()
+            .filter(|t| list.iter().any(|x| x.eq_ignore_ascii_case(t)))
+            .collect(),
+        _ => neuralsgbd_catalog::EXPORTABLE_TABLES.to_vec(),
+    };
+
+    let mut reports = Vec::new();
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0u64;
+
+    let mut export_one = |td: &neuralsgbd_storage::TableData| -> Result<()> {
+        let rep = match format {
+            LakehouseFormat::Parquet => {
+                let pq_path = dest.join(format!("{}.parquet", td.name));
+                let bytes = neuralsgbd_storage::write_parquet_table(td, &pq_path)?;
+                neuralsgbd_storage::LakehouseTableReport {
+                    table: td.name.clone(),
+                    rows: td.row_count(),
+                    data_file: pq_path.display().to_string(),
+                    bytes,
+                    metadata_file: None,
+                    snapshot_id: None,
+                    iceberg_version: None,
+                }
+            }
+            LakehouseFormat::Iceberg => neuralsgbd_storage::write_iceberg_table(td, dest)?,
+        };
+        total_rows += rep.rows;
+        total_bytes += rep.bytes;
+        reports.push(rep);
+        Ok(())
+    };
+
+    for tname in selected {
+        let (cols, rows) = cat.dump_table(tname)?;
+        let td = catalog_table_to_lakehouse(tname, &cols, &rows);
+        export_one(&td)?;
+    }
+
+    if include_windows {
+        let win_td = build_signal_windows_table(db)?;
+        export_one(&win_td)?;
+    }
+
+    let summary = LakehouseBackupReport {
+        format: format.as_str().into(),
+        dest: dest.display().to_string(),
+        tables_exported: reports.len(),
+        total_rows,
+        total_bytes,
+        tables: reports,
+    };
+    let _ = std::fs::write(
+        dest.join("nsdb_lakehouse_manifest.json"),
+        serde_json::to_string_pretty(&summary)?,
+    );
+    let _ = cat.append_audit(
+        "local",
+        "admin",
+        if format == LakehouseFormat::Iceberg { "ops.backup_iceberg" } else { "ops.backup_parquet" },
+        &dest.display().to_string(),
+        "ok",
+        &serde_json::json!({"tables": summary.tables_exported, "rows": summary.total_rows, "bytes": summary.total_bytes}).to_string(),
+    );
+    Ok(summary)
 }

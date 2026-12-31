@@ -151,6 +151,17 @@ enum Cmd {
         /// Copia apenas arquivos novos/alterados (pula segmentos imutáveis já salvos)
         #[arg(long)] incremental: bool,
     },
+    /// Backup das tabelas do catálogo (e opcionalmente signal_windows) em Apache Parquet ou Apache Iceberg v2
+    BackupTables {
+        /// Diretório de destino (arquivos .parquet ou warehouse Iceberg v2)
+        #[arg(long)] to: PathBuf,
+        /// Formato lakehouse: parquet | iceberg
+        #[arg(long = "lake-format", default_value = "parquet")] lake_format: String,
+        /// Subconjunto de tabelas separadas por vírgula (vazio = todas as 18 tabelas)
+        #[arg(long)] tables: Option<String>,
+        /// Inclui também a tabela analítica `signal_windows` (1s FFT/bandpower)
+        #[arg(long)] include_windows: bool,
+    },
     /// Restaura um banco a partir de um arquivo `.nsdb` ou diretório de backup
     Restore {
         #[arg(long)] from: PathBuf,
@@ -902,6 +913,28 @@ fn main() -> Result<()> {
                     println!("backup criado em {} ({} itens verificados, {} falhas)", to.display(), results.len(), bad);
                 }
                 if bad > 0 { anyhow::bail!("backup com verificações falhando"); }
+            }
+        }
+        Cmd::BackupTables { to, lake_format, tables, include_windows } => {
+            let fmt = service::LakehouseFormat::parse(&lake_format)?;
+            let filter: Option<Vec<String>> = tables.map(|s| {
+                s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+            });
+            let rep = service::backup_tables(&db, &to, fmt, filter.as_deref(), include_windows)?;
+            if format == OutputFormat::Json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "backup-tables ({}) → {}: {} tabela(s), {} linha(s), {:.2} KB",
+                    rep.format, rep.dest, rep.tables_exported, rep.total_rows, rep.total_bytes as f64 / 1024.0
+                );
+                for t in &rep.tables {
+                    if let Some(v) = t.iceberg_version {
+                        println!("  {:22} {:>6} linhas · {:>8} B · iceberg v{}", t.table, t.rows, t.bytes, v);
+                    } else {
+                        println!("  {:22} {:>6} linhas · {:>8} B · {}", t.table, t.rows, t.bytes, t.data_file);
+                    }
+                }
             }
         }
         Cmd::Restore { from, to } => {

@@ -166,6 +166,16 @@ impl Database {
         service::backup_db_incremental(&self.path, dest.as_ref())
     }
 
+    pub fn backup_tables(
+        &self,
+        dest: impl AsRef<Path>,
+        format: service::LakehouseFormat,
+        tables: Option<&[String]>,
+        include_windows: bool,
+    ) -> Result<service::LakehouseBackupReport> {
+        service::backup_tables(&self.path, dest.as_ref(), format, tables, include_windows)
+    }
+
     pub fn pack(&self, out_file: impl AsRef<Path>) -> Result<neuralsgbd_storage::ArchiveReport> {
         service::pack_db(&self.path, out_file.as_ref())
     }

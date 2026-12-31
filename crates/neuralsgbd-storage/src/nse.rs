@@ -176,6 +176,7 @@ impl NseReader {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic)?;
         if &magic != NSE_MAGIC {
@@ -184,10 +185,12 @@ impl NseReader {
         let mut lb = [0u8; 4];
         file.read_exact(&mut lb)?;
         let hlen = u32::from_le_bytes(lb) as usize;
+        if hlen as u64 > file_len.saturating_sub(8) || hlen > 32 * 1024 * 1024 {
+            return Err(invalid(format!("tamanho de header NSE1 inválido: {hlen}")));
+        }
         let mut hb = vec![0u8; hlen];
         file.read_exact(&mut hb)?;
         let header: NseHeader = serde_json::from_slice(&hb).map_err(|e| invalid(format!("header nse: {e}")))?;
-        let file_len = file.metadata()?.len();
         let mut pos = file.stream_position()?;
         let mut blocks = Vec::new();
         let mut bh = [0u8; NSE_BLOCK_HDR];
@@ -224,6 +227,10 @@ impl NseReader {
     }
 
     fn read_block(&self, b: &NseBlockMeta) -> io::Result<ChannelSpikes> {
+        let file_len = self.file.metadata()?.len();
+        if b.data_offset.saturating_add(b.comp_len as u64) > file_len || b.raw_len > 512 * 1024 * 1024 {
+            return Err(invalid("tamanho/offset de bloco NSE1 inválido"));
+        }
         let mut comp = vec![0u8; b.comp_len];
         #[cfg(unix)]
         {
@@ -246,14 +253,22 @@ impl NseReader {
             return Err(invalid(format!("CRC/tamanho divergente no canal {} do .nse", b.stats.channel_idx)));
         }
         let count = b.stats.spike_count;
-        let ts_bytes = count * 8;
+        let ts_bytes = count.checked_mul(8).ok_or_else(|| invalid("overflow spike_count no .nse"))?;
+        let snip_count = count
+            .checked_mul(self.header.snippet_len)
+            .ok_or_else(|| invalid("overflow snippet_len no .nse"))?;
+        let snip_bytes = snip_count
+            .checked_mul(2)
+            .ok_or_else(|| invalid("overflow snippet_bytes no .nse"))?;
+        if ts_bytes.checked_add(snip_bytes) != Some(raw.len()) {
+            return Err(invalid(format!("tamanho do bloco .nse incompatível com spike_count={count}")));
+        }
         let mut timestamps_ns = Vec::with_capacity(count);
         let mut cur_ts = 0i64;
         for c in raw[..ts_bytes].chunks_exact(8) {
             cur_ts = cur_ts.wrapping_add(i64::from_le_bytes(c.try_into().unwrap()));
             timestamps_ns.push(cur_ts);
         }
-        let snip_count = count * self.header.snippet_len;
         let mut snippets = Vec::with_capacity(snip_count);
         let mut cur_s = 0i16;
         for c in raw[ts_bytes..].chunks_exact(2) {

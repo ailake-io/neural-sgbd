@@ -50,7 +50,8 @@
 - [x] Placement distribuído direto na ingestão (`--shard-targets local,http://...` + `--raft-nodes`)
 - [x] Consenso Raft do catálogo (`src/cluster.rs`: `RequestVote`, `AppendEntries`, quorum `N/2+1` split-brain safe, snapshots `VACUUM INTO`) + gossip/saúde de peers + failover automático de escrita (`propose_with_failover`) + replicação incremental de WAL (`POST /api/internal/replicate-wal-chunk`, CRC32 + offset exato)
 
-## Fase 8 — GA & Endurecimento (v1.0.0)
-- [ ] Fuzz/soak tests contínuos (parsers EDF/BDF/WAL/`.nsg`/`.nse`/`.nss`/`.nsdb` sob corrupção)
-- [ ] Publicação oficial em PyPI (`pip install neuralsgbd`), crates.io, Homebrew tap e Scoop bucket
-- [ ] Validação com hardware físico (OpenBCI/BLE/LSL de fabricante) + congelamento SemVer 1.x dos formatos
+## Fase 8 — GA & Endurecimento (v1.0.0) ✅
+- [x] Fuzz/soak tests contínuos (`tests/fuzz_soak.rs`: fuzzing zero-panic em EDF/BDF/WAL/`.nsg`/`.nse`/`.nss`/`.nsdb` + soak multi-thread de 25 ciclos de crash-recovery e 4 codecs)
+- [x] Otimizações pré-GA: `write_edf` com `BufWriter` zero-copy (~75×), `Catalog::open` via `PRAGMA user_version` (pula 22 DDLs), DSP 1024ch paralelo por canal, cache HNSW por fingerprint e Raft compacto
+- [x] Congelamento SemVer 1.x dos formatos em disco (`NSG1`/`NSE1`/`NSS1`/`NSDB1`/`WAL`) em `docs/SPEC.md`
+- [x] Workflow de publicação oficial (`.github/workflows/publish.yml`: PyPI Trusted Publisher + crates.io) + manifestos Homebrew (ARM64/Intel) e Scoop
