@@ -98,7 +98,19 @@ segments(segment_id PK, session_id FK, path, seq, start_device_ts_ns,
 | `ALIGN_NEAREST(emg, 250Hz)` | Fase 3 (multi-taxa; precisa ClockSync de 2 streams) |
 | `SPLIT BY subject RATIO SEED` | utilitário determinístico no catálogo (Fase 3/4) |
 
-## 6. Versionamento
+## 6. Versionamento e Congelamento SemVer 1.x (v1.0.0 GA)
 
-Header `version: 1`. Mudanças incompatíveis de layout ⇒ `version: 2` + leitor aceita
-v1/v2. Nunca reescrever segmento existente para migrar formato: converter = novo segmento.
+A partir da **`v1.0.0`**, todos os formatos em disco abaixo são **congelados** sob garantia
+de compatibilidade retroativa para toda a série **`1.x`**:
+
+| Formato | Magic | Versão | Garantia 1.x |
+|---|---|---|---|
+| Segmento contínuo `.nsg` | `NSG1` + footer opcional `NIDX` | `version: 1` | Leitura garantida em qualquer `1.x`; novos campos no header JSON sempre aditivos com `#[serde(default)]`; codecs: `delta-zstd`, `dod-zstd`, `lpc2-zstd`, `delta-lz4`, `auto`. |
+| Segmento de spikes/snippets `.nse` | `NSE1` | `version: 1` | Blocos esparsos por canal (Delta(i64) timestamps + snippets `i16` + Zstd + CRC32). |
+| Segmento de estimulação `.nss` | `NSS1` | `version: 1` | Padrões bifásicos Blindsight/ICMS + zone map eletroquímico Shannon `k ≤ 1.85` + CRC32. |
+| Container portátil `.nsdb` | `NSDB1` | `version: 1` | Arquivo único (`catalog.sqlite` + `wal/` + `segments/` + `indices/`) com Zstd adaptativo + CRC32 por entrada + bloqueio de path traversal. |
+| WAL durável `.wal` | `NSDB` | `version: 1` | Frames append-only com CRC32; recuperação determinística por truncamento de cauda corrupta. |
+| Catálogo SQLite `catalog.sqlite` | `PRAGMA user_version = 5` | `5` | Migrações futuras estritamente aditivas; tabelas clínicas (`annotations`, `phosphene_map`, `audit_log`) imutáveis via triggers SQLite. |
+
+Mudanças incompatíveis de layout exigem major bump (`v2.0.0` / `version: 2`) com leitor dual v1/v2.
+Nunca reescrever segmento existente para migrar formato: converter = gravar novo segmento.

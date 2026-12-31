@@ -218,6 +218,36 @@ impl Role {
     }
 }
 
+/// Tabelas do catálogo exportáveis para Parquet / Apache Iceberg (exclui `api_keys` por segurança).
+pub const EXPORTABLE_TABLES: &[&str] = &[
+    "subjects",
+    "sensor_rigs",
+    "electrodes",
+    "sessions",
+    "assessments",
+    "annotations",
+    "segments",
+    "units",
+    "spikes",
+    "decoders",
+    "stimulation_pulses",
+    "electrode_health",
+    "device_telemetry",
+    "phosphene_map",
+    "psychophysics_trials",
+    "streams",
+    "event_segments",
+    "audit_log",
+];
+
+#[derive(Debug, Clone)]
+pub enum CatalogCell {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
 /// Metadados de chave de API (o segredo nunca é armazenado nem exposto; apenas hash SHA-256).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRow {
@@ -603,6 +633,8 @@ pub struct Catalog {
     pub path: PathBuf,
 }
 
+const SCHEMA_VERSION: i32 = 5;
+
 impl Catalog {
     pub fn open(db_dir: impl AsRef<Path>) -> Result<Self> {
         let db_dir = db_dir.as_ref();
@@ -615,15 +647,24 @@ impl Catalog {
         let path = db_dir.join("catalog.sqlite");
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Fast path: banco já inicializado na versão atual do schema pula os 22 DDLs!
+        let cur_ver: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap_or(0);
+        if cur_ver == SCHEMA_VERSION {
+            return Ok(Self { conn, path });
+        }
         // Inicialização concorrente (vários processos abrindo o mesmo banco):
         // retry com backoff em SQLITE_BUSY em pragmas/schema/migração.
         let mut attempt = 0u32;
         loop {
             let init = (|| -> Result<()> {
                 conn.pragma_update(None, "journal_mode", "WAL")?;
-                conn.pragma_update(None, "foreign_keys", "ON")?;
                 conn.execute_batch(SCHEMA)?;
-                migrate(&conn)
+                migrate(&conn)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                Ok(())
             })();
             match init {
                 Ok(()) => break,
@@ -1440,6 +1481,47 @@ impl Catalog {
             Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0))?)
         };
         Ok((q("subjects")?, q("sessions")?, q("segments")?))
+    }
+
+    /// Lê esquema `(nome, tipo_sql)` e linhas tipadas de uma tabela permitida para
+    /// exportação Parquet / Apache Iceberg.
+    pub fn dump_table(&self, table: &str) -> Result<(Vec<(String, String)>, Vec<Vec<CatalogCell>>)> {
+        if !EXPORTABLE_TABLES.contains(&table) {
+            return Err(CatalogError::NotFound(format!("tabela não exportável: {table}")));
+        }
+        let mut cols = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            for r in rows {
+                cols.push(r?);
+            }
+        }
+        let n_cols = cols.len();
+        let mut out_rows = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&format!("SELECT * FROM {table}"))?;
+            let mut qrows = stmt.query([])?;
+            while let Some(row) = qrows.next()? {
+                let mut vals = Vec::with_capacity(n_cols);
+                for i in 0..n_cols {
+                    let cell = match row.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => CatalogCell::Null,
+                        rusqlite::types::ValueRef::Integer(v) => CatalogCell::Int(v),
+                        rusqlite::types::ValueRef::Real(v) => CatalogCell::Float(v),
+                        rusqlite::types::ValueRef::Text(b) => {
+                            CatalogCell::Text(String::from_utf8_lossy(b).into_owned())
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            CatalogCell::Text(format!("<blob:{}B>", b.len()))
+                        }
+                    };
+                    vals.push(cell);
+                }
+                out_rows.push(vals);
+            }
+        }
+        Ok((cols, out_rows))
     }
 }
 

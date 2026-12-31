@@ -233,11 +233,13 @@
       </section>
 
       <section class="panel">
-        <h2>Operação &amp; Backup Portátil (.nsdb)</h2>
-        <p class="mono">Empacota catalog.sqlite + WAL + segmentos (.nsg/.nse/.nss) + índices em um único arquivo <code>.nsdb</code> com CRC32 + Zstd.</p>
+        <h2>Operação &amp; Backup (.nsdb / Parquet / Apache Iceberg v2)</h2>
+        <p class="mono">Exporte o banco completo em <code>.nsdb</code> portátil ou todas as tabelas tipadas em <b>Apache Parquet (ZSTD)</b> / <b>Apache Iceberg v2</b> (compatível com DuckDB, Spark, PyIceberg e BigLake).</p>
         <div class="row">
-          <div><label>Destino (vazio = automático no db)</label><input id="inBackupTo" placeholder="backup.nsdb" size="26"></div>
-          <button id="btnBackup">💾 Gerar arquivo .nsdb</button>
+          <div><label>Formato</label><select id="selBackupFmt"><option value="nsdb">.nsdb (banco completo)</option><option value="parquet">Parquet (tabelas ZSTD)</option><option value="iceberg">Apache Iceberg v2 (snapshots)</option></select></div>
+          <div><label>Destino (vazio = automático)</label><input id="inBackupTo" placeholder="backup-lakehouse" size="22"></div>
+          <label class="inline"><input id="chkBackupWin" type="checkbox"> +signal_windows</label>
+          <button id="btnBackup">💾 Executar Backup</button>
         </div>
         <pre id="backupOut" class="sqlout" style="display:none"></pre>
       </section>
@@ -538,8 +540,10 @@ $('btnCreateKey').onclick=async()=>{try{$('err').textContent='';
   await loadSecurity();
 }catch(e){err(e)}};
 $('btnBackup').onclick=async()=>{try{$('err').textContent='';
-  const r=await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({to:$('inBackupTo').value.trim()})});
+  const fmt=$('selBackupFmt').value, to=$('inBackupTo').value.trim(), incWin=$('chkBackupWin').checked;
+  const r=fmt==='nsdb'
+    ? await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to})})
+    : await api('/api/backup-tables',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to,format:fmt,include_windows:incWin})});
   $('backupOut').style.display='block';
   $('backupOut').textContent=JSON.stringify(r,null,2);
   await loadSecurity();

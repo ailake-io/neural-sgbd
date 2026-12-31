@@ -142,7 +142,10 @@ pub fn inspect_archive(archive_path: impl AsRef<Path>) -> io::Result<ArchiveRepo
     let mut f = File::open(archive_path)?;
     let bytes_archive = f.metadata()?.len();
     let count = read_header(&mut f)?;
-    let mut entries = Vec::with_capacity(count as usize);
+    if count > 100_000 {
+        return Err(io_err(format!("contagem de entradas inválida no .nsdb: {count}")));
+    }
+    let mut entries = Vec::with_capacity((count as usize).min(1024));
     let mut bytes_raw = 0u64;
     for _ in 0..count {
         let mut b4 = [0u8; 4];
@@ -164,6 +167,10 @@ pub fn inspect_archive(archive_path: impl AsRef<Path>) -> io::Result<ArchiveRepo
         let checksum = u32::from_le_bytes(b4);
         f.read_exact(&mut b8)?;
         let stored_len = u64::from_le_bytes(b8);
+        let pos = f.stream_position()?;
+        if stored_len > bytes_archive.saturating_sub(pos) {
+            return Err(io_err(format!("tamanho armazenado inválido ({stored_len} B) em {rel_path}")));
+        }
         f.seek(SeekFrom::Current(stored_len as i64))?;
         bytes_raw += raw_len;
         entries.push(ArchiveEntryMeta {
@@ -191,7 +198,10 @@ pub fn unpack_archive(archive_path: impl AsRef<Path>, dest_dir: impl AsRef<Path>
     let mut f = File::open(archive_path)?;
     let bytes_archive = f.metadata()?.len();
     let count = read_header(&mut f)?;
-    let mut entries = Vec::with_capacity(count as usize);
+    if count > 100_000 {
+        return Err(io_err(format!("contagem de entradas inválida no .nsdb: {count}")));
+    }
+    let mut entries = Vec::with_capacity((count as usize).min(1024));
     let mut bytes_raw = 0u64;
 
     for _ in 0..count {
@@ -214,6 +224,10 @@ pub fn unpack_archive(archive_path: impl AsRef<Path>, dest_dir: impl AsRef<Path>
         let expected_crc = u32::from_le_bytes(b4);
         f.read_exact(&mut b8)?;
         let stored_len = u64::from_le_bytes(b8);
+        let pos = f.stream_position()?;
+        if stored_len > bytes_archive.saturating_sub(pos) || raw_len > 2 * 1024 * 1024 * 1024 {
+            return Err(io_err(format!("tamanho inválido ({stored_len}/{raw_len} B) em {rel_path}")));
+        }
         let mut payload = vec![0u8; stored_len as usize];
         f.read_exact(&mut payload)?;
 

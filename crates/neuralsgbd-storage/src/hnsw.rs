@@ -22,6 +22,9 @@ pub struct PersistedWindowEntry {
 /// o grafo HNSW em memória em milissegundos sem descomprimir `.nsg`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedWindowIndex {
+    /// Assinatura do catálogo (`n_sessions:n_segments:total_bytes`) p/ cache hit instantâneo.
+    #[serde(default)]
+    pub fingerprint: String,
     pub entries: Vec<PersistedWindowEntry>,
 }
 

@@ -798,6 +798,7 @@ impl SegmentReader {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic)?;
         if &magic != SEGMENT_MAGIC {
@@ -806,6 +807,9 @@ impl SegmentReader {
         let mut lenb = [0u8; 4];
         file.read_exact(&mut lenb)?;
         let hlen = u32::from_le_bytes(lenb) as usize;
+        if hlen as u64 > file_len.saturating_sub(8) || hlen > 32 * 1024 * 1024 {
+            return Err(io_invalid(format!("tamanho de header NSG1 inválido: {hlen}")));
+        }
         let mut hb = vec![0u8; hlen];
         file.read_exact(&mut hb)?;
         let header: SegmentHeader =
@@ -813,14 +817,13 @@ impl SegmentReader {
         if header.version != SEGMENT_VERSION {
             return Err(io_invalid(format!("versão de segmento não suportada: {}", header.version)));
         }
-        let file_len = file.metadata()?.len();
         let header_end = file.stream_position()?;
         // Fast path: tenta ler o footer contíguo `NIDX` em 1 leitura (0 seeks por canal).
         let mut blocks = if let Some(indexed) = Self::try_read_footer_index(&mut file, header_end, file_len)? {
             indexed
         } else {
             // Fallback compatível com segmentos v1 gravados antes do footer.
-            let mut blocks = Vec::with_capacity(header.n_channels);
+            let mut blocks = Vec::with_capacity(header.n_channels.min(4096));
             let mut pos = header_end;
             let mut bh = [0u8; BLOCK_HEADER_LEN];
             while pos < file_len {
@@ -828,7 +831,13 @@ impl SegmentReader {
                 file.read_exact(&mut bh)?;
                 let data_offset = pos + BLOCK_HEADER_LEN as u64;
                 let meta = decode_block_header(&bh, data_offset);
-                pos = data_offset + meta.comp_len as u64;
+                let next_pos = data_offset
+                    .checked_add(meta.comp_len as u64)
+                    .ok_or_else(|| io_invalid("overflow de offset de bloco NSG1"))?;
+                if next_pos > file_len {
+                    return Err(io_invalid("bloco NSG1 truncado além do EOF"));
+                }
+                pos = next_pos;
                 blocks.push(meta);
             }
             blocks
@@ -883,6 +892,15 @@ impl SegmentReader {
     fn read_block_raw(&self, block: &BlockMeta) -> io::Result<Vec<i16>> {
         if block.raw_len == 0 {
             return Ok(Vec::new());
+        }
+        let file_len = self.file.metadata()?.len();
+        if block.data_offset.saturating_add(block.comp_len as u64) > file_len
+            || block.raw_len > 512 * 1024 * 1024
+        {
+            return Err(io_invalid(format!(
+                "tamanho/offset de bloco inválido no canal {} (comp={}, raw={})",
+                block.channel_idx, block.comp_len, block.raw_len
+            )));
         }
         let mut comp = vec![0u8; block.comp_len];
         #[cfg(unix)]
